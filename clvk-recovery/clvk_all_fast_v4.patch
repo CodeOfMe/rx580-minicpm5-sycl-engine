@@ -1,0 +1,1631 @@
+diff --git a/src/device.cpp b/src/device.cpp
+index 94c592d..bc7fa50 100644
+--- a/src/device.cpp
++++ b/src/device.cpp
+@@ -36,6 +36,7 @@
+ #endif
+ #endif
+ 
++constexpr VkMemoryPropertyFlags cvk_device::buffer_device_memory_types[];
+ constexpr VkMemoryPropertyFlags cvk_device::buffer_supported_memory_types[];
+ constexpr VkMemoryPropertyFlags cvk_device::image_supported_memory_types[];
+ 
+@@ -403,6 +404,7 @@ bool cvk_device::init_extensions() {
+         VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,
+         VK_ARM_SHADER_CORE_BUILTINS_EXTENSION_NAME,
+         VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME,
++        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+     };
+ 
+     if (m_properties.apiVersion < VK_MAKE_VERSION(1, 2, 0)) {
+@@ -598,6 +600,12 @@ void cvk_device::init_command_pointers(VkInstance instance) {
+         m_vkfns.vkGetBufferDeviceAddressKHR =
+             GET_INSTANCE_PROC(instance, vkGetBufferDeviceAddressKHR);
+     }
++    m_vkfns.vkGetMemoryHostPointerPropertiesEXT = nullptr;
++    if (is_vulkan_extension_enabled(
++            VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
++        m_vkfns.vkGetMemoryHostPointerPropertiesEXT =
++            GET_INSTANCE_PROC(instance, vkGetMemoryHostPointerPropertiesEXT);
++    }
+ }
+ 
+ void cvk_device::init_compiler_options() {
+@@ -663,7 +671,9 @@ void cvk_device::init_compiler_options() {
+     }
+ 
+     // Types support
+-    if (!supports_fp16()) {
++    // Prototype: cl_khr_fp16 is reported for SYCL aspect checks, but clspv
++    // still receives -fp16=0 so raw DPC++ half instructions are lowered.
++    if (!m_features_float16_int8.shaderFloat16) {
+         m_device_compiler_options += " -fp16=0 ";
+     }
+     if (!supports_fp64()) {
+@@ -804,12 +814,16 @@ void cvk_device::build_extension_ils_list() {
+         }
+     }
+ 
+-    // Enable cl_khr_fp16 if we have 16-bit storage and shaderFloat16
++    // Enable cl_khr_fp16 if we have 16-bit storage and shaderFloat16.
++    // Prototype: also advertise it when only 16-bit storage is available; the
++    // clspv half lowering pass emulates half arithmetic/conversions with
++    // 32-bit ops, so SYCL's aspect::fp16 checks pass without Float16 SPIR-V.
+     if ((is_vulkan_extension_enabled(VK_KHR_16BIT_STORAGE_EXTENSION_NAME) &&
+          m_features_16bit_storage.storageBuffer16BitAccess) &&
+-        (is_vulkan_extension_enabled(
+-             VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) &&
+-         m_features_float16_int8.shaderFloat16)) {
++        ((is_vulkan_extension_enabled(
++              VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) &&
++          m_features_float16_int8.shaderFloat16) ||
++         true)) {
+         m_has_fp16_support = true;
+         m_extensions.push_back(MAKE_NAME_VERSION(1, 0, 0, "cl_khr_fp16"));
+     }
+@@ -953,8 +967,8 @@ void cvk_device::build_extension_ils_list() {
+     m_opencl_c_features = {
+         MAKE_NAME_VERSION(3, 0, 0, "__opencl_c_images"),
+         MAKE_NAME_VERSION(3, 0, 0, "__opencl_c_3d_image_writes"),
+-        // TODO(#216) re-enable when clspv ready
+-        // MAKE_NAME_VERSION(3, 0, 0, "__opencl_c_generic_address_space"),
++        // Prototype: enable generic address-space lowering for DPC++ SPIR-V.
++        MAKE_NAME_VERSION(3, 0, 0, "__opencl_c_generic_address_space"),
+     };
+     if (supports_read_write_images()) {
+         m_opencl_c_features.push_back(
+diff --git a/src/device.hpp b/src/device.hpp
+index e94cace..241651c 100644
+--- a/src/device.hpp
++++ b/src/device.hpp
+@@ -36,6 +36,7 @@
+ struct cvk_vulkan_extension_functions {
+     PFN_vkGetCalibratedTimestampsEXT vkGetCalibratedTimestampsEXT;
+     PFN_vkGetBufferDeviceAddressKHR vkGetBufferDeviceAddressKHR;
++    PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT;
+ };
+ 
+ #define MAKE_NAME_VERSION(major, minor, patch, name)                           \
+@@ -167,6 +168,11 @@ struct cvk_device : public _cl_device_id,
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+     }
+ 
++    CHECK_RETURN bool memory_index_is_host_visible(uint32_t index) const {
++        return m_mem_properties.memoryTypes[index].propertyFlags &
++               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++    }
++
+     struct allocation_parameters {
+         VkDeviceSize size;
+         uint32_t memory_type_index;
+@@ -177,6 +183,10 @@ struct cvk_device : public _cl_device_id,
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+     };
+ 
++    static constexpr VkMemoryPropertyFlags buffer_device_memory_types[] = {
++        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++    };
++
+     static constexpr VkMemoryPropertyFlags buffer_supported_memory_types[] = {
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+             VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+@@ -218,14 +228,64 @@ struct cvk_device : public _cl_device_id,
+ 
+     CHECK_RETURN allocation_parameters
+     select_memory_for(VkBuffer buffer, cl_mem_flags flags) const {
+-        UNUSED(flags);
+         VkMemoryRequirements memreqs;
+         vkGetBufferMemoryRequirements(m_dev, buffer, &memreqs);
+ 
+         allocation_parameters ret;
+         ret.size = memreqs.size;
+-        ret.memory_type_index =
+-            memory_type_index_for_buffer(memreqs.memoryTypeBits);
++        const cl_mem_flags host_flags =
++            CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR | CL_MEM_ALLOC_HOST_PTR;
++        if ((flags & host_flags) != 0) {
++            // Host-backed buffers stay in host-visible memory so host
++            // copies/maps remain direct.
++            static const size_t uncached_min = []() -> size_t {
++                const char* v = std::getenv("CLVK_HOST_UNCACHED_MB");
++                if (v && v[0]) return (size_t) std::strtoull(v, nullptr, 10) << 20;
++                const char* a = std::getenv("CLVK_HOST_UNCACHED");
++                return (a && a[0] == '1') ? (size_t) 1 : (size_t) 0;
++            }();
++            if (uncached_min != 0 && memreqs.size >= uncached_min) {
++                static const VkMemoryPropertyFlags one[] = {
++                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
++                ret.memory_type_index = memory_type_index_for_resource(
++                    memreqs.memoryTypeBits, 1, one,
++                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++                if (ret.memory_type_index == VK_MAX_MEMORY_TYPES)
++                    ret.memory_type_index =
++                        memory_type_index_for_buffer(memreqs.memoryTypeBits);
++            } else {
++                ret.memory_type_index =
++                    memory_type_index_for_buffer(memreqs.memoryTypeBits);
++            }
++        } else {
++            // Device buffers belong in VRAM (the DEVICE_LOCAL heap), not the
++            // host-visible GTT heap which clvk otherwise prefers.  The cutoff
++            // used to be 32 MiB, which put the prompt path's dequantized-expert
++            // weights (2-4 MiB, read by the expert GEMM right after dequant)
++            // in GTT: the dequant + GEMM pair then ran over PCIe, ~3x slower
++            // for the whole prompt.  Only small (<2 MiB) plain buffers stay in
++            // host-visible memory (they are small control buffers that clvk
++            // maps or that the host updates frequently).
++            // CLVK_SMALL_GTT_MB=N overrides the cutoff.
++            static const size_t small_gtt = [] {
++                const char* v = std::getenv("CLVK_SMALL_GTT_MB");
++                return v ? ((size_t)std::atoll(v) << 20) : ((size_t)2 << 20);
++            }();
++            if (small_gtt != 0 && memreqs.size < small_gtt) {
++                ret.memory_type_index =
++                    memory_type_index_for_buffer(memreqs.memoryTypeBits);
++            } else {
++                ret.memory_type_index = memory_type_index_for_resource(
++                    memreqs.memoryTypeBits,
++                    ARRAY_SIZE(buffer_device_memory_types),
++                    buffer_device_memory_types);
++                if (ret.memory_type_index == VK_MAX_MEMORY_TYPES) {
++                    ret.memory_type_index =
++                        memory_type_index_for_buffer(memreqs.memoryTypeBits);
++                }
++            }
++        }
+         ret.memory_coherent = memory_index_is_coherent(ret.memory_type_index);
+ 
+         return ret;
+@@ -618,14 +678,42 @@ struct cvk_device : public _cl_device_id,
+         static std::mutex queue_allocation_lock;
+         std::lock_guard lock(queue_allocation_lock);
+ 
+-        // Simple round-robin allocation for now
+-        auto& queue = m_vulkan_queues[m_vulkan_queue_alloc_index++];
+-
+-        if (m_vulkan_queue_alloc_index == m_vulkan_queues.size()) {
+-            m_vulkan_queue_alloc_index = 0;
++        // Fewest live users first (the engine's copy queue and its compute
++        // queue must not land on the same VkQueue: submissions then serialise
++        // and every queue wait drains the other's work too).  Ties: the
++        // lowest index.
++        if (m_vulkan_queue_users.size() != m_vulkan_queues.size()) {
++            m_vulkan_queue_users.assign(m_vulkan_queues.size(), 0);
++        }
++        size_t best = 0;
++        if (!m_vulkan_queue0_reserved) {
++            // The first command queue (the engine's default in-order queue)
++            // owns VkQueue 0 for the life of the process: the prompt path's
++            // copy queue and the verifier queues must never share it, or
++            // submissions serialise and a queue wait drains the other's work.
++            m_vulkan_queue0_reserved = true;
++            best = 0;
++        } else {
++            best = m_vulkan_queues.size() > 1 ? 1 : 0;
++            for (size_t i = best + 1; i < m_vulkan_queues.size(); ++i) {
++                if (m_vulkan_queue_users[i] < m_vulkan_queue_users[best]) {
++                    best = i;
++                }
++            }
++        }
++        ++m_vulkan_queue_users[best];
++        m_vulkan_queue_alloc_index = (uint32_t) ((best + 1) % m_vulkan_queues.size());
++        return m_vulkan_queues[best];
++    }
++    void vulkan_queue_release(cvk_vulkan_queue_wrapper& q) {
++        static std::mutex queue_allocation_lock;
++        std::lock_guard lock(queue_allocation_lock);
++        for (size_t i = 0; i < m_vulkan_queues.size(); ++i) {
++            if (&m_vulkan_queues[i] == &q && i < m_vulkan_queue_users.size()) {
++                --m_vulkan_queue_users[i];
++                break;
++            }
+         }
+-
+-        return queue;
+     }
+ 
+     cl_device_fp_config fp_config(cl_device_info fptype) const {
+@@ -692,6 +780,12 @@ struct cvk_device : public _cl_device_id,
+                          ext) != m_vulkan_device_extensions.end();
+     }
+ 
++    bool supports_external_memory_host() const {
++        return is_vulkan_extension_enabled(
++                   VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) &&
++               m_vkfns.vkGetMemoryHostPointerPropertiesEXT != nullptr;
++    }
++
+     // Get a previously created Vulkan pipeline cache for a given SPIR-V binary,
+     // or create a new one if necessary. Returns true if an existing pipeline
+     // cache was found and reused.
+@@ -925,6 +1019,8 @@ private:
+     std::vector<const char*> m_vulkan_device_extensions;
+ 
+     std::vector<cvk_vulkan_queue_wrapper> m_vulkan_queues;
++    std::vector<int> m_vulkan_queue_users;   // live command queues per VkQueue
++    bool m_vulkan_queue0_reserved = false;
+     uint32_t m_vulkan_queue_alloc_index;
+ 
+     std::string m_extension_string;
+diff --git a/src/event.hpp b/src/event.hpp
+index 8abc3ea..af7c3c4 100644
+--- a/src/event.hpp
++++ b/src/event.hpp
+@@ -63,6 +63,10 @@ struct cvk_event : public _cl_event, api_object<object_magic::event> {
+ 
+     virtual cl_int wait() = 0;
+ 
++    // Completion callbacks (e.g. the USM shim's deferred host fills) must run
++    // before commands that depend on this event are executed.
++    virtual bool has_callbacks() const { return false; }
++
+     virtual uint64_t get_profiling_info(cl_profiling_info pinfo) const = 0;
+ 
+ protected:
+@@ -93,6 +97,11 @@ struct cvk_event_command : public cvk_event {
+ 
+     cl_int get_status() const override final { return m_status; }
+ 
++    bool has_callbacks() const override final {
++        std::lock_guard<std::mutex> lock(m_lock);
++        return !m_callbacks.empty();
++    }
++
+     cl_int wait() override final {
+         std::unique_lock<std::mutex> lock(m_lock);
+         cvk_debug_group(loggroup::event,
+@@ -137,7 +146,7 @@ private:
+         cb.pointer(this, m_status, cb.data);
+     }
+ 
+-    std::mutex m_lock;
++    mutable std::mutex m_lock;
+     std::condition_variable m_cv;
+     cl_int m_status;
+     cl_ulong m_profiling_data[4]{};
+diff --git a/src/exports.map b/src/exports.map
+index 8a0520a..efdd7cc 100644
+--- a/src/exports.map
++++ b/src/exports.map
+@@ -1,5 +1,6 @@
+ CLVK_UNIT_TESTING_FCT {
+ global:
++    clIcdGetPlatformIDsKHR;
+     clvk_override_device_max_compute_work_group_count;
+     clvk_restore_device_properties;
+     clvk_get_config;
+diff --git a/src/memory.cpp b/src/memory.cpp
+index e21891d..cfa603f 100644
+--- a/src/memory.cpp
++++ b/src/memory.cpp
+@@ -100,10 +100,16 @@ bool cvk_buffer::init() {
+     auto device = m_context->device();
+     auto vkdev = device->vulkan_device();
+ 
++    const bool try_host_import =
++        has_flags(CL_MEM_USE_HOST_PTR) && m_host_ptr != nullptr &&
++        device->supports_external_memory_host();
++    VkExternalMemoryBufferCreateInfo extMemInfo = {
++        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
++        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+     // Create the buffer
+     const VkBufferCreateInfo createInfo = {
+         VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, // sType
+-        nullptr,                              // pNext
++        try_host_import ? &extMemInfo : nullptr, // pNext
+         0,                                    // flags
+         m_size,
+         prepare_usage_flags(), // usage
+@@ -118,21 +124,63 @@ bool cvk_buffer::init() {
+         return false;
+     }
+ 
+-    // Select memory type
+-    cvk_device::allocation_parameters params =
+-        device->select_memory_for(m_buffer, flags());
+-    if (params.memory_type_index == VK_MAX_MEMORY_TYPES) {
+-        return false;
++    bool imported = false;
++    if (try_host_import) {
++        VkMemoryHostPointerPropertiesEXT host_props = {};
++        host_props.sType =
++            VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
++        VkResult hr = device->vkfns().vkGetMemoryHostPointerPropertiesEXT(
++            vkdev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            m_host_ptr, &host_props);
++        if (hr == VK_SUCCESS && host_props.memoryTypeBits != 0) {
++            VkMemoryRequirements req;
++            vkGetBufferMemoryRequirements(vkdev, m_buffer, &req);
++            uint32_t bits = req.memoryTypeBits & host_props.memoryTypeBits;
++            uint32_t type_index = device->memory_type_index_for_buffer(bits);
++            if (type_index != VK_MAX_MEMORY_TYPES) {
++                m_memory = std::make_shared<cvk_memory_allocation>(
++                    vkdev, req.size, type_index,
++                    device->memory_index_is_coherent(type_index),
++                    device->keep_memory_allocations_mapped());
++                res = m_memory->allocate_imported(
++                    device->uses_physical_addressing(), m_host_ptr);
++                if (res == VK_SUCCESS) {
++                    imported = true;
++                    cvk_info("Imported host pointer %p as buffer memory "
++                             "(type %u, size %zu)",
++                             m_host_ptr, type_index, (size_t)req.size);
++                } else {
++                    cvk_warn_fn("Host pointer import allocation failed (%d), "
++                                "falling back to copy",
++                                res);
++                    m_memory.reset();
++                }
++            }
++        }
++        if (!imported) {
++            cvk_warn_fn("VK_EXT_external_memory_host import unavailable for "
++                        "pointer %p, falling back to copy",
++                        m_host_ptr);
++        }
+     }
+ 
+-    // Allocate memory
+-    m_memory = std::make_shared<cvk_memory_allocation>(
+-        vkdev, params.size, params.memory_type_index, params.memory_coherent,
+-        device->keep_memory_allocations_mapped());
+-    res = m_memory->allocate(device->uses_physical_addressing());
++    if (!imported) {
++        // Select memory type
++        cvk_device::allocation_parameters params =
++            device->select_memory_for(m_buffer, flags());
++        if (params.memory_type_index == VK_MAX_MEMORY_TYPES) {
++            return false;
++        }
+ 
+-    if (res != VK_SUCCESS) {
+-        return false;
++        // Allocate memory
++        m_memory = std::make_shared<cvk_memory_allocation>(
++            vkdev, params.size, params.memory_type_index,
++            params.memory_coherent, device->keep_memory_allocations_mapped());
++        res = m_memory->allocate(device->uses_physical_addressing());
++
++        if (res != VK_SUCCESS) {
++            return false;
++        }
+     }
+ 
+     // Bind the buffer to memory
+@@ -142,7 +190,8 @@ bool cvk_buffer::init() {
+         return false;
+     }
+ 
+-    if (has_any_flag(CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) {
++    if (!imported &&
++        has_any_flag(CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) {
+         if (!copy_from(m_host_ptr, 0, m_size)) {
+             return false;
+         }
+diff --git a/src/memory.hpp b/src/memory.hpp
+index 050db27..def36a4 100644
+--- a/src/memory.hpp
++++ b/src/memory.hpp
+@@ -54,6 +54,27 @@ struct cvk_memory_allocation {
+         return vkAllocateMemory(m_device, &memoryAllocateInfo, 0, &m_memory);
+     }
+ 
++    VkResult allocate_imported(bool physical_addressing, void* host_ptr) {
++        VkImportMemoryHostPointerInfoEXT importInfo = {
++            VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++            nullptr,
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            host_ptr};
++        VkMemoryAllocateFlagsInfo flagsInfo = {
++            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
++            physical_addressing ? &importInfo : nullptr,
++            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
++        VkMemoryAllocateInfo memoryAllocateInfo = {
++            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++            physical_addressing
++                ? reinterpret_cast<const void*>(&flagsInfo)
++                : reinterpret_cast<const void*>(&importInfo),
++            m_size,
++            m_memory_type_index,
++        };
++        return vkAllocateMemory(m_device, &memoryAllocateInfo, 0, &m_memory);
++    }
++
+     void invalidate(VkDeviceSize offset, VkDeviceSize size) {
+         if (!m_coherent) {
+             TRACE_BEGIN("invalidate_memory", "offset", offset, "size", size);
+@@ -92,6 +113,7 @@ struct cvk_memory_allocation {
+     }
+ 
+     VkDeviceMemory vulkan_memory() { return m_memory; }
++    uint32_t memory_type_index() const { return m_memory_type_index; }
+ 
+ private:
+     VkDevice m_device;
+@@ -210,6 +232,15 @@ struct cvk_mem : public _cl_mem, api_object<object_magic::memory_object> {
+         }
+     }
+ 
++    bool is_host_visible() const {
++        auto alloc = memory();
++        if (!alloc) {
++            return false;
++        }
++        return context()->device()->memory_index_is_host_visible(
++            alloc->memory_type_index());
++    }
++
+     static bool is_image_type(cl_mem_object_type type) {
+         return ((type == CL_MEM_OBJECT_IMAGE1D) ||
+                 (type == CL_MEM_OBJECT_IMAGE1D_ARRAY) ||
+diff --git a/src/program.cpp b/src/program.cpp
+index 595c2ba..147ebc6 100644
+--- a/src/program.cpp
++++ b/src/program.cpp
+@@ -1020,6 +1020,8 @@ std::string cvk_program::prepare_build_options(const cvk_device* device) const {
+         {"-cl-std=CL2.0", "-cl-std=CL2.0 -inline-entry-points"},
+         {"-cl-std=CL3.0", "-cl-std=CL3.0 -inline-entry-points"},
+         {"-create-library", ""},
++        // DPC++/UR OpenCL default option for Intel GPUs; clspv doesn't accept it.
++        {"-ze-opt-greater-than-4GB-buffer-required", ""},
+     };
+ 
+     for (auto& subst : option_substitutions) {
+@@ -1043,6 +1045,11 @@ std::string cvk_program::prepare_build_options(const cvk_device* device) const {
+     // The device sets up some compiler options based on its capabilities.
+     options += " " + device->get_device_specific_compile_options() + " ";
+ 
++    // Additional options requested by the user (CLVK_CLSPV_OPTIONS).
++    if (!config.clspv_options().empty()) {
++        options += " " + config.clspv_options() + " ";
++    }
++
+     // Denorm options
+     std::vector<std::string> denormPreserve;
+     std::vector<std::string> denormFlushToZero;
+@@ -1135,6 +1142,34 @@ static std::mutex g_llvm_compile_mutex;
+ cl_int cvk_program::parse_user_spec_constants() {
+ #if COMPILER_AVAILABLE && ENABLE_SPIRV_IL
+ #ifndef CLSPV_ONLINE_COMPILER
++    // Most programs have no specialization constants.  llvm-spirv
++    // --spec-const-info is a separate process per program (~15-25 ms each) and
++    // is pure overhead when there is nothing to report: scan the SPIR-V
++    // instruction stream for OpSpecConstant* opcodes first.
++    if (m_il.size() >= 5 * sizeof(uint32_t) &&
++        (m_il.size() % sizeof(uint32_t)) == 0) {
++        const uint32_t* words = reinterpret_cast<const uint32_t*>(m_il.data());
++        const size_t nwords = m_il.size() / sizeof(uint32_t);
++        size_t i = 5;
++        bool has_spec_constant = false;
++        while (i < nwords) {
++            const uint32_t word = words[i];
++            const uint32_t word_count = word >> 16;
++            const uint32_t opcode = word & 0xffff;
++            if (word_count == 0 || i + word_count > nwords) {
++                break;
++            }
++            if (opcode >= spv::OpSpecConstantTrue &&
++                opcode <= spv::OpSpecConstantOp) {
++                has_spec_constant = true;
++                break;
++            }
++            i += word_count;
++        }
++        if (!has_spec_constant) {
++            return CL_SUCCESS;
++        }
++    }
+     // We'll need to go through the whole temp folder rigamarole to query the
+     // spec constant info with the command line tool.
+     std::filesystem::path tmp_prefix(config.compiler_temp_dir());
+@@ -1232,6 +1267,41 @@ cl_build_status cvk_program::do_build_inner_offline(bool build_to_ir,
+                                                     std::string& tmp_folder) {
+     TRACE_FUNCTION("build_to_ir", build_to_ir, "build_from_il", build_from_il,
+                    "build_options", TRACE_STRING(build_options.c_str()));
++    // Cached clspv output for a SPIR-V-IL program can be loaded before writing
++    // the IL to a temporary file and running llvm-spirv -r: both are per-program
++    // external processes (~15-20 ms each), and the cache key already covers the
++    // IL, the clspv path and every build option.
++    if (build_from_il && !build_to_ir && !config.cache_dir().empty()) {
++        std::string early_key = config.clspv_path() + " " + build_options;
++        early_key.append((const char*) m_il.data(), m_il.size());
++        const cvk_sha1_hash early_sha1 =
++            cvk_sha1(early_key.data(), (uint32_t) early_key.size());
++        std::string early_path = append_paths(config.cache_dir(),
++            std::string("clspv-out.") + to_hex_string(
++                reinterpret_cast<const uint8_t*>(early_sha1.data()),
++                SHA1_DIGEST_NUM_BYTES) + ".bin");
++        std::ifstream cached(early_path, std::ios::in | std::ios::binary);
++        if (cached.is_open()) {
++            std::string bytes((std::istreambuf_iterator<char>(cached)),
++                              std::istreambuf_iterator<char>());
++            if (!bytes.empty()) {
++                std::string cached_output_file =
++                    append_paths(tmp_folder, "compiled.spv");
++                std::ofstream out(cached_output_file,
++                                  std::ios::out | std::ios::binary);
++                out.write(bytes.data(), (std::streamsize) bytes.size());
++                bool wrote = out.good();
++                out.close();
++                if (wrote &&
++                    m_binary->load(cached_output_file.c_str())) {
++                    cvk_info("clspv output for this program is cached: %s",
++                             early_path.c_str());
++                    m_binary_from_clspv_cache = true;
++                    return CL_BUILD_SUCCESS;
++                }
++            }
++        }
++    }
+     // Compose clspv command-line
+     std::string cmd{config.clspv_path};
+     cmd += " ";
+@@ -1369,12 +1439,56 @@ cl_build_status cvk_program::do_build_inner_offline(bool build_to_ir,
+     cmd += " -o ";
+     cmd += shell_quote_token(clspv_output_file);
+ 
+-    // Call clspv
+-    int status = cvk_exec(cmd, &m_build_log);
+-    if (status != 0) {
+-        cvk_error_fn("failed to compile the program");
+-        cvk_debug_fn("%s", m_build_log.c_str());
+-        return CL_BUILD_ERROR;
++    // The clspv step is deterministic for a given input IL and option string and
++    // is the expensive part of a program build (clang + LLVM + the linked
++    // builtin library).  Keep its output in CLVK_CACHE_DIR keyed by a SHA-1 of
++    // both, so a repeated run (the same kernels, the same options) skips it.
++    std::string cache_path;
++    if (!config.cache_dir().empty()) {
++        // Only what changes the output: the exact option string and the
++        // input (not the random temp paths inside `cmd`).
++        std::string key_material = config.clspv_path() + " " + build_options;
++        if (build_from_il) {
++            key_material.append((const char*) m_il.data(), m_il.size());
++        } else {
++            key_material.append(m_source);
++        }
++        const cvk_sha1_hash sha1 = cvk_sha1(key_material.data(), (uint32_t) key_material.size());
++        cache_path = append_paths(config.cache_dir,
++            std::string("clspv-out.") + to_hex_string(
++                reinterpret_cast<const uint8_t*>(sha1.data()), SHA1_DIGEST_NUM_BYTES) + ".bin");
++    }
++    bool cache_hit = false;
++    if (!cache_path.empty()) {
++        std::ifstream cached(cache_path, std::ios::in | std::ios::binary);
++        if (cached.is_open()) {
++            std::string bytes((std::istreambuf_iterator<char>(cached)),
++                              std::istreambuf_iterator<char>());
++            std::ofstream out(clspv_output_file, std::ios::out | std::ios::binary);
++            out.write(bytes.data(), (std::streamsize) bytes.size());
++            cache_hit = out.good() && !bytes.empty();
++        }
++    }
++    if (cache_hit) {
++        cvk_info("clspv output for this program is cached: %s", cache_path.c_str());
++        m_binary_from_clspv_cache = true;
++    } else {
++        // Call clspv
++        int status = cvk_exec(cmd, &m_build_log);
++        if (status != 0) {
++            cvk_error_fn("failed to compile the program");
++            cvk_debug_fn("%s", m_build_log.c_str());
++            return CL_BUILD_ERROR;
++        }
++        if (!cache_path.empty()) {
++            std::ifstream in(clspv_output_file, std::ios::in | std::ios::binary);
++            std::string bytes((std::istreambuf_iterator<char>(in)),
++                              std::istreambuf_iterator<char>());
++            if (!bytes.empty()) {
++                std::ofstream out(cache_path, std::ios::out | std::ios::binary);
++                out.write(bytes.data(), (std::streamsize) bytes.size());
++            }
++        }
+     }
+ 
+     // Load output from clspv
+@@ -1721,6 +1835,7 @@ void cvk_program::do_build() {
+     if (!loaded_from_binary()) {
+         m_ir.clear();
+     }
++    m_binary_from_clspv_cache = false;
+     m_stripped_binary.clear();
+     vkDestroyShaderModule(device->vulkan_device(), m_shader_module, nullptr);
+     m_shader_module = VK_NULL_HANDLE;
+@@ -1764,7 +1879,7 @@ void cvk_program::do_build() {
+         return;
+     }
+ 
+-    if (!cache_hit) {
++    if (!cache_hit && !m_binary_from_clspv_cache) {
+         // Validate
+         // TODO validate with different rules depending on the binary type
+         if (m_binary_type == CL_PROGRAM_BINARY_TYPE_EXECUTABLE) {
+diff --git a/src/program.hpp b/src/program.hpp
+index d46c147..6b9fd08 100644
+--- a/src/program.hpp
++++ b/src/program.hpp
+@@ -1157,6 +1157,9 @@ private:
+         m_dev_status;
+     cvk_build_options m_build_options;
+     std::unique_ptr<spir_binary> m_binary;
++    // True when the SPIR-V was loaded from the clspv output cache: it was
++    // validated when first produced, so skip the (expensive) validator run.
++    bool m_binary_from_clspv_cache = false;
+     std::string m_build_log;
+     std::vector<cvk_sampler_holder> m_literal_samplers;
+     VkPushConstantRange m_push_constant_range;
+diff --git a/src/queue.cpp b/src/queue.cpp
+index 1ff797e..b570b2f 100644
+--- a/src/queue.cpp
++++ b/src/queue.cpp
+@@ -29,6 +29,84 @@ static cvk_executor_thread_pool* get_thread_pool() {
+     return state->thread_pool();
+ }
+ 
++namespace {
++
++constexpr size_t kStagingChunkBytes = (size_t)64 << 20;
++
++// One-shot device-side buffer copy on the given clvk queue.  Used when one of
++// the buffers lives in VRAM (DEVICE_LOCAL, non host-visible).
++bool submit_buffer_copy(cvk_command_queue* queue, cvk_buffer* src,
++                        size_t src_offset, cvk_buffer* dst, size_t dst_offset,
++                        size_t size) {
++    if (size == 0) {
++        return true;
++    }
++    cvk_command_buffer cmdbuf(queue);
++    if (!cmdbuf.begin()) {
++        return false;
++    }
++    VkMemoryBarrier barrier = {
++        VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        nullptr,
++        VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
++            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
++    vkCmdPipelineBarrier(
++        cmdbuf,
++        VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++        0, 1, &barrier, 0, nullptr, 0, nullptr);
++    VkBufferCopy region = {
++        src->vulkan_buffer_offset() + src_offset,
++        dst->vulkan_buffer_offset() + dst_offset,
++        size,
++    };
++    vkCmdCopyBuffer(cmdbuf, src->vulkan_buffer(), dst->vulkan_buffer(), 1,
++                    &region);
++    if (!cmdbuf.end()) {
++        return false;
++    }
++    return cmdbuf.submit_and_wait();
++}
++
++void fill_host_memory(void* begin, const void* pattern, size_t pattern_size,
++                      size_t size) {
++    auto end = pointer_offset(begin, size);
++    if (pattern_size == 1) {
++        int p = *reinterpret_cast<const uint8_t*>(pattern);
++        memset(begin, p, size);
++    } else if (pattern_size == 2) {
++        uint16_t p = *reinterpret_cast<const uint16_t*>(pattern);
++        auto dst = static_cast<uint8_t*>(begin);
++        while (dst < end) {
++            memcpy(dst, &p, sizeof(p));
++            dst += sizeof(p);
++        }
++    } else if (pattern_size == 4) {
++        uint32_t p = *reinterpret_cast<const uint32_t*>(pattern);
++        auto dst = static_cast<uint8_t*>(begin);
++        while (dst < end) {
++            memcpy(dst, &p, sizeof(p));
++            dst += sizeof(p);
++        }
++    } else if (pattern_size == 8) {
++        uint64_t p = *reinterpret_cast<const uint64_t*>(pattern);
++        auto dst = static_cast<uint8_t*>(begin);
++        while (dst < end) {
++            memcpy(dst, &p, sizeof(p));
++            dst += sizeof(p);
++        }
++    } else {
++        auto address = static_cast<uint8_t*>(begin);
++        while (address < end) {
++            memcpy(address, pattern, pattern_size);
++            address += pattern_size;
++        }
++    }
++}
++
++} // namespace
++
+ cvk_command_queue::cvk_command_queue(
+     cvk_context* ctx, cvk_device* device,
+     cl_command_queue_properties properties,
+@@ -53,6 +131,7 @@ cvk_command_queue::cvk_command_queue(
+         m_controllers.push_back(
+             std::make_unique<cvk_queue_controller_batch_parameters>(this));
+     }
++    m_reaper = std::thread(&cvk_command_queue::reaper, this);
+ 
+     TRACE_CNT_VAR_INIT(batch_in_flight_counter, "batches", this->track());
+     TRACE_CNT_VAR_INIT(group_in_flight_counter, "groups", this->track());
+@@ -74,6 +153,49 @@ cvk_command_queue::~cvk_command_queue() {
+     if (m_executor != nullptr) {
+         get_thread_pool()->return_executor(m_executor);
+     }
++    {
++        // every deferred completion runs before the queue goes away: the
++        // reaper owns fences and events of commands submitted asynchronously
++        std::unique_lock<std::mutex> lock(m_pending_lock);
++        m_reaper_quit = true;
++        m_pending_cv.notify_all();
++    }
++    if (m_reaper.joinable()) {
++        m_reaper.join();
++    }
++    m_device->vulkan_queue_release(m_vulkan_queue);
++}
++
++void cvk_command_queue::defer_completion(VkFence fence,
++                                         std::function<void()> complete) {
++    std::lock_guard<std::mutex> lock(m_pending_lock);
++    m_pending.push_back({fence, std::move(complete)});
++    m_pending_cv.notify_all();
++}
++
++void cvk_command_queue::reaper() {
++    cvk_set_current_thread_name_if_supported("clvk-reaper");
++    std::unique_lock<std::mutex> lock(m_pending_lock);
++    for (;;) {
++        m_pending_cv.wait(lock, [this] { return m_reaper_quit || !m_pending.empty(); });
++        if (m_pending.empty()) {
++            if (m_reaper_quit) {
++                return;
++            }
++            continue;
++        }
++        pending_completion p = std::move(m_pending.front());
++        m_pending.pop_front();
++        lock.unlock();
++        if (p.fence != VK_NULL_HANDLE) {
++            vkWaitForFences(m_device->vulkan_device(), 1, &p.fence, VK_TRUE, UINT64_MAX);
++            vkDestroyFence(m_device->vulkan_device(), p.fence, nullptr);
++        }
++        if (p.complete) {
++            p.complete();
++        }
++        lock.lock();
++    }
+ }
+ 
+ void cvk_command_queue::detach_from_context() { m_context.reset(nullptr); }
+@@ -185,6 +307,16 @@ cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
+     // Enqueue the command
+     std::lock_guard<std::mutex> lock(m_lock);
+     if (cmd->can_be_batched()) {
++        if (m_command_batch && m_command_batch->last_command_has_callbacks()) {
++            // The previous command's event carries a completion callback (a
++            // deferred host fill): close the batch so the next command waits
++            // for the event (and its callback) in the executor instead of
++            // being recorded into the same command buffer.
++            err = end_current_command_batch(true);
++            if (err != CL_SUCCESS) {
++                return err;
++            }
++        }
+         if (!m_command_batch) {
+             // Create a new command batch
+             m_command_batch = std::make_unique<cvk_command_batch>(this);
+@@ -197,13 +329,39 @@ cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
+             return err;
+         }
+ 
+-        // End command batch when size limit reached
+-        if (m_command_batch->batch_size() >= m_max_cmd_batch_size ||
++        // Submit a copy-only batch early once it holds a decent chunk of DMA
++        // work: with async submission the executor hands it to Vulkan while
++        // the host keeps queueing/reading, instead of holding it until the
++        // next wait.  This overlaps the prompt-fill host reads with the
++        // host->VRAM copies (the engine reads 64-expert batches and queues the
++        // matching copies; without this the two phases ran serially).
++        static const cl_uint kCopyBatchFlush = [] {
++            const char* v = std::getenv("CLVK_COPY_BATCH_FLUSH");
++            return v ? (cl_uint) std::strtoul(v, nullptr, 10) : 64u;
++        }();
++        static const cl_uint kCmdBatchFlush = [] {
++            const char* v = std::getenv("CLVK_CMD_BATCH_FLUSH");
++            return v ? (cl_uint) std::strtoul(v, nullptr, 10) : 0u;
++        }();
++        const bool copy_batch_ready =
++            async_submit_enabled() && kCopyBatchFlush > 0 &&
++            m_command_batch->copy_buffer_count() >= kCopyBatchFlush &&
++            m_command_batch->all_copy_buffers();
++        const bool cmd_batch_ready =
++            async_submit_enabled() && kCmdBatchFlush > 0 &&
++            m_command_batch->batch_size() >= kCmdBatchFlush;
++        if (copy_batch_ready || cmd_batch_ready ||
++            m_command_batch->batch_size() >= m_max_cmd_batch_size ||
+             (m_nb_batch_in_flight == 0 &&
+              m_command_batch->batch_size() >= m_max_first_cmd_batch_size)) {
+             if ((err = end_current_command_batch()) != CL_SUCCESS) {
+                 return err;
+             }
++            if (copy_batch_ready || cmd_batch_ready) {
++                if ((err = flush_no_lock()) != CL_SUCCESS) {
++                    return err;
++                }
++            }
+         }
+     } else {
+         // End the current command batch
+@@ -252,9 +410,38 @@ cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
+     return CL_SUCCESS;
+ }
+ 
++// OpenCL requires a command's event wait list to be honoured even when the
++// waiting command is enqueued on a different queue than the producer.  clvk
++// batches commands per queue and only waits for dependency events when the
++// command executes, so the producer queue must be flushed before the waiting
++// command can run; otherwise a command waiting on an event still held in
++// another queue's unflushed command batch deadlocks.  Flush every external
++// queue referenced by the wait list before enqueuing the waiting command.
++static void flush_external_dependency_queues(
++    cvk_command_queue* self, cl_uint num_dep_events,
++    _cl_event* const* dep_events) {
++    if (num_dep_events == 0 || dep_events == nullptr) {
++        return;
++    }
++    for (cl_uint i = 0; i < num_dep_events; i++) {
++        if (dep_events[i] == nullptr) {
++            continue;
++        }
++        auto* ev = icd_downcast(dep_events[i]);
++        if (ev->is_user_event()) {
++            continue;
++        }
++        cvk_command_queue* dep_queue = ev->queue();
++        if (dep_queue != nullptr && dep_queue != self) {
++            dep_queue->flush();
++        }
++    }
++}
++
+ cl_int cvk_command_queue::enqueue_command_with_deps(
+     cvk_command* cmd, cl_uint num_dep_events, _cl_event* const* dep_events,
+     _cl_event** event) {
++    flush_external_dependency_queues(this, num_dep_events, dep_events);
+     cmd->set_dependencies(num_dep_events, dep_events);
+     return enqueue_command_with_retry(cmd, event);
+ }
+@@ -262,6 +449,7 @@ cl_int cvk_command_queue::enqueue_command_with_deps(
+ cl_int cvk_command_queue::enqueue_command_with_deps(
+     cvk_command* cmd, bool blocking, cl_uint num_dep_events,
+     _cl_event* const* dep_events, _cl_event** event) {
++    flush_external_dependency_queues(this, num_dep_events, dep_events);
+     cmd->set_dependencies(num_dep_events, dep_events);
+ 
+     _cl_event* evt;
+@@ -332,6 +520,12 @@ cl_int cvk_command_queue::wait_for_events(cl_uint num_events,
+ 
+     if (queues_to_flush.size() == 1) {
+         for (auto q : queues_to_flush) {
++            // With async submission the queue's commands run in its executor
++            // thread in FIFO order.  Executing them here from the waiting
++            // thread would let a later command overtake an earlier one still
++            // being processed by the executor: just wait for the events.
++            if (q->async_submit_enabled())
++                continue;
+             auto status = q->execute_cmds_required_by(num_events, event_list);
+             if (status != CL_SUCCESS)
+                 return status;
+@@ -365,7 +559,9 @@ cl_int cvk_command_group::execute_cmds() {
+                      cl_command_type_to_string(cmd->type()), cmd->event());
+ 
+         cl_int status = cmd->execute();
+-        if (status != CL_COMPLETE && global_status == CL_SUCCESS)
++        // CL_RUNNING means the command was submitted asynchronously and its
++        // event will be completed later by the reaper: not an error.
++        if (status != CL_COMPLETE && status != CL_RUNNING && global_status == CL_SUCCESS)
+             global_status = status;
+         cvk_debug_fn("command returned %d", status);
+ 
+@@ -547,8 +743,10 @@ cl_int cvk_command_queue::finish() {
+     }
+ 
+     if (m_finish_event != nullptr) {
+-        _cl_event* evt_list = (_cl_event*)&*m_finish_event;
+-        execute_cmds_required_by_no_lock(1, &evt_list, lock);
++        if (!async_submit_enabled()) {
++            _cl_event* evt_list = (_cl_event*)&*m_finish_event;
++            execute_cmds_required_by_no_lock(1, &evt_list, lock);
++        }
+         m_finish_event->wait();
+     }
+ 
+@@ -1263,33 +1461,114 @@ cl_int cvk_command_batch::do_action() {
+ 
+     cvk_info("executing batch of %lu commands", m_commands.size());
+ 
+-    if (!m_command_buffer->submit_and_wait()) {
+-        return CL_OUT_OF_RESOURCES;
++    // The event-completion path reads the command's profiling data through the
++    // event, which a destroyed command no longer provides: keep profiling
++    // queues synchronous (async_submit_enabled() excludes them).
++    if (!m_queue->async_submit_enabled()) {
++        if (!m_command_buffer->submit_and_wait()) {
++            return CL_OUT_OF_RESOURCES;
++        }
++        m_queue->batch_completed();
++        return CL_COMPLETE;
+     }
+ 
+-    m_queue->batch_completed();
++    auto& queue = m_queue->vulkan_queue();
++    VkDevice vkdev = m_queue->device()->vulkan_device();
++    VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
++    VkFence fence = VK_NULL_HANDLE;
++    if (vkCreateFence(vkdev, &fence_info, nullptr, &fence) != VK_SUCCESS) {
++        return CL_OUT_OF_RESOURCES;
++    }
++    VkCommandBuffer cmdbuf = m_command_buffer->handle();
++    if (queue.submit(cmdbuf, fence) != VK_SUCCESS) {
++        vkDestroyFence(vkdev, fence, nullptr);
++        return CL_OUT_OF_RESOURCES;
++    }
++    // the command objects are gone when the executor drops the batch: keep the
++    // events alive and the command buffer allocated until the fence signals
++    std::vector<cvk_event_holder> events;
++    events.emplace_back(m_event);
++    for (auto& cmd : m_commands) {
++        events.emplace_back(cmd->event());
++    }
++    // also keep the batchable commands alive until the fence signals: they own
++    // the buffer/memory references the command buffer uses
++    using batch_payload = std::tuple<std::vector<cvk_event_holder>,
++                                     cvk_command_queue_holder,
++                                     std::unique_ptr<cvk_command_buffer>,
++                                     std::vector<std::unique_ptr<cvk_command_batchable>>>;
++    auto payload = std::make_shared<batch_payload>(
++        std::move(events), cvk_command_queue_holder{&*m_queue},
++        std::move(m_command_buffer), std::move(m_commands));
++    m_queue->defer_completion(fence, [payload]() {
++        for (auto& ev : std::get<0>(*payload)) {
++            ev->set_status(CL_COMPLETE);
++        }
++        std::get<1>(*payload)->batch_completed();
++    });
+ 
+-    return CL_COMPLETE;
++    return CL_RUNNING;
+ }
+ 
+ cl_int cvk_command_buffer_host_copy::do_action() {
+-    bool success = false;
+-
+-    switch (m_type) {
+-    case CL_COMMAND_WRITE_IMAGE:
+-    case CL_COMMAND_WRITE_BUFFER:
+-        success = m_buffer->copy_from(m_ptr, m_offset, m_size);
+-        break;
+-    case CL_COMMAND_READ_IMAGE:
+-    case CL_COMMAND_READ_BUFFER:
+-        success = m_buffer->copy_to(m_ptr, m_offset, m_size);
+-        break;
+-    default:
+-        CVK_ASSERT(false);
+-        break;
++    const bool is_write =
++        (m_type == CL_COMMAND_WRITE_IMAGE ||
++         m_type == CL_COMMAND_WRITE_BUFFER);
++
++    if (m_buffer->is_host_visible()) {
++        bool success = false;
++        switch (m_type) {
++        case CL_COMMAND_WRITE_IMAGE:
++        case CL_COMMAND_WRITE_BUFFER:
++            success = m_buffer->copy_from(m_ptr, m_offset, m_size);
++            break;
++        case CL_COMMAND_READ_IMAGE:
++        case CL_COMMAND_READ_BUFFER:
++            success = m_buffer->copy_to(m_ptr, m_offset, m_size);
++            break;
++        default:
++            CVK_ASSERT(false);
++            break;
++        }
++        return success ? CL_COMPLETE : CL_OUT_OF_RESOURCES;
+     }
+ 
+-    return success ? CL_COMPLETE : CL_OUT_OF_RESOURCES;
++    // Target is DEVICE_LOCAL (VRAM) and cannot be mapped. Stage the transfer
++    // through a bounded host-visible buffer and use vkCmdCopyBuffer.
++    size_t chunk_cap = std::min(m_size, kStagingChunkBytes);
++    if (chunk_cap == 0) {
++        return CL_COMPLETE;
++    }
++    cl_int err = CL_SUCCESS;
++    auto staging = cvk_buffer::create(
++        m_queue->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
++        chunk_cap, nullptr, &err);
++    if (!staging || err != CL_SUCCESS) {
++        return CL_OUT_OF_RESOURCES;
++    }
++    auto host_base = static_cast<uint8_t*>(m_ptr);
++    for (size_t done = 0; done < m_size;) {
++        size_t chunk = std::min(chunk_cap, m_size - done);
++        if (is_write) {
++            if (!staging->copy_from(host_base + done, 0, chunk)) {
++                return CL_OUT_OF_RESOURCES;
++            }
++            if (!submit_buffer_copy(m_queue, staging.get(), 0, m_buffer,
++                                    m_offset + done, chunk)) {
++                return CL_OUT_OF_RESOURCES;
++            }
++        } else {
++            if (!submit_buffer_copy(m_queue, m_buffer, m_offset + done,
++                                    staging.get(), 0, chunk)) {
++                return CL_OUT_OF_RESOURCES;
++            }
++            if (!staging->copy_to(host_base + done, 0, chunk)) {
++                return CL_OUT_OF_RESOURCES;
++            }
++        }
++        done += chunk;
++    }
++    return CL_COMPLETE;
+ }
+ 
+ struct rectangle {
+@@ -1436,11 +1715,31 @@ cl_int cvk_command_copy_buffer_rect::do_action() {
+     return CL_COMPLETE;
+ }
+ 
+-cl_int cvk_command_copy_buffer::do_action() {
+-    bool success =
+-        m_src_buffer->copy_to(m_dst_buffer, m_src_offset, m_dst_offset, m_size);
+-
+-    return success ? CL_COMPLETE : CL_OUT_OF_RESOURCES;
++cl_int cvk_command_copy_buffer::build_batchable_inner(
++    cvk_command_buffer& cmdbuf) {
++    if (m_size == 0) {
++        return CL_SUCCESS;
++    }
++    VkMemoryBarrier barrier = {
++        VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        nullptr,
++        VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
++            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
++    vkCmdPipelineBarrier(cmdbuf,
++                         VK_PIPELINE_STAGE_HOST_BIT |
++                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                         VK_PIPELINE_STAGE_TRANSFER_BIT |
++                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                         0, 1, &barrier, 0, nullptr, 0, nullptr);
++    VkBufferCopy region = {
++        m_src_buffer->vulkan_buffer_offset() + m_src_offset,
++        m_dst_buffer->vulkan_buffer_offset() + m_dst_offset,
++        m_size,
++    };
++    vkCmdCopyBuffer(cmdbuf, m_src_buffer->vulkan_buffer(),
++                    m_dst_buffer->vulkan_buffer(), 1, &region);
++    return CL_SUCCESS;
+ }
+ 
+ namespace {
+@@ -1456,33 +1755,116 @@ void memset_multi(void* dst, void* pattern_ptr, size_t size) {
+ } // namespace
+ 
+ cl_int cvk_command_fill_buffer::do_action() {
+-    memobj_map_holder map_holder{m_buffer,
+-                                 memobj_map_holder::access::write_only};
+-
+-    if (!map_holder.map()) {
+-        return CL_OUT_OF_RESOURCES;
+-    }
++    if (m_buffer->is_host_visible()) {
++        memobj_map_holder map_holder{m_buffer,
++                                     memobj_map_holder::access::write_only};
+ 
+-    auto begin = pointer_offset(m_buffer->host_va(), m_offset);
+-    auto end = pointer_offset(begin, m_size);
++        if (!map_holder.map()) {
++            return CL_OUT_OF_RESOURCES;
++        }
+ 
+-    if (m_pattern_size == 1) {
+-        int pattern = *reinterpret_cast<uint8_t*>(m_pattern.data());
+-        memset(begin, pattern, m_size);
+-    } else if (m_pattern_size == 2) {
+-        memset_multi<uint16_t>(begin, m_pattern.data(), m_size);
+-    } else if (m_pattern_size == 4) {
+-        memset_multi<uint32_t>(begin, m_pattern.data(), m_size);
+-    } else if (m_pattern_size == 8) {
+-        memset_multi<uint64_t>(begin, m_pattern.data(), m_size);
+-    } else {
+-        auto address = begin;
+-        while (address < end) {
+-            memcpy(address, m_pattern.data(), m_pattern_size);
+-            address = pointer_offset(address, m_pattern_size);
++        auto begin = pointer_offset(m_buffer->host_va(), m_offset);
++        fill_host_memory(begin, m_pattern.data(), m_pattern_size, m_size);
++        return CL_COMPLETE;
++    }
++
++    // Fast path for device-local buffers: vkCmdFillBuffer writes a repeating
++    // 32-bit pattern directly in VRAM.  The staging fallback below copied a
++    // 64 MiB host staging buffer into VRAM 64 MiB at a time with a blocking
++    // submit per chunk: zeroing the 7.78 GiB expert cache at startup took
++    // ~3.5 s instead of a fraction of a second.
++    if (m_size > 0 && (m_offset % 4) == 0 && (m_size % 4) == 0) {
++        bool have_pattern = false;
++        uint32_t pattern32 = 0;
++        if (m_pattern_size == 1) {
++            uint8_t p = static_cast<uint8_t>(m_pattern[0]);
++            pattern32 = (uint32_t)p * 0x01010101u;
++            have_pattern = true;
++        } else if (m_pattern_size == 2) {
++            uint16_t p;
++            memcpy(&p, m_pattern.data(), sizeof(p));
++            pattern32 = (uint32_t)p | ((uint32_t)p << 16);
++            have_pattern = true;
++        } else if (m_pattern_size == 4) {
++            memcpy(&pattern32, m_pattern.data(), sizeof(pattern32));
++            have_pattern = true;
++        } else if (m_pattern_size == 8) {
++            uint64_t p;
++            memcpy(&p, m_pattern.data(), sizeof(p));
++            uint32_t lo = (uint32_t)p, hi = (uint32_t)(p >> 32);
++            if (lo == hi) {
++                pattern32 = lo;
++                have_pattern = true;
++            }
++        }
++        if (have_pattern) {
++            cvk_command_buffer cmdbuf(m_queue);
++            if (!cmdbuf.begin()) {
++                return CL_OUT_OF_RESOURCES;
++            }
++            VkMemoryBarrier barrier = {
++                VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                nullptr,
++                VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
++                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
++            vkCmdPipelineBarrier(
++                cmdbuf,
++                VK_PIPELINE_STAGE_HOST_BIT |
++                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                VK_PIPELINE_STAGE_TRANSFER_BIT |
++                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                0, 1, &barrier, 0, nullptr, 0, nullptr);
++            vkCmdFillBuffer(cmdbuf, m_buffer->vulkan_buffer(),
++                            m_buffer->vulkan_buffer_offset() + m_offset,
++                            m_size, pattern32);
++            VkMemoryBarrier after = {
++                VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                nullptr,
++                VK_ACCESS_TRANSFER_WRITE_BIT,
++                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
++            vkCmdPipelineBarrier(
++                cmdbuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                    VK_PIPELINE_STAGE_TRANSFER_BIT,
++                0, 1, &after, 0, nullptr, 0, nullptr);
++            if (!cmdbuf.end()) {
++                return CL_OUT_OF_RESOURCES;
++            }
++            if (!cmdbuf.submit_and_wait()) {
++                return CL_OUT_OF_RESOURCES;
++            }
++            return CL_COMPLETE;
+         }
+     }
+ 
++    size_t chunk_cap =
++        std::min(m_size, kStagingChunkBytes) / m_pattern_size * m_pattern_size;
++    if (chunk_cap == 0) {
++        chunk_cap = m_size;
++    }
++    cl_int err = CL_SUCCESS;
++    auto staging = cvk_buffer::create(
++        m_queue->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
++        chunk_cap, nullptr, &err);
++    if (!staging || err != CL_SUCCESS) {
++        return CL_OUT_OF_RESOURCES;
++    }
++    if (!staging->map_write_only()) {
++        return CL_OUT_OF_RESOURCES;
++    }
++    fill_host_memory(staging->host_va(), m_pattern.data(), m_pattern_size,
++                     chunk_cap);
++    staging->unmap_to_write(0, chunk_cap);
++    for (size_t done = 0; done < m_size;) {
++        size_t chunk = std::min(chunk_cap, m_size - done);
++        if (!submit_buffer_copy(m_queue, staging.get(), 0, m_buffer,
++                                m_offset + done, chunk)) {
++            return CL_OUT_OF_RESOURCES;
++        }
++        done += chunk;
++    }
+     return CL_COMPLETE;
+ }
+ 
+diff --git a/src/queue.hpp b/src/queue.hpp
+index d14ab68..f4dde49 100644
+--- a/src/queue.hpp
++++ b/src/queue.hpp
+@@ -14,6 +14,9 @@
+ 
+ #pragma once
+ 
++#include <cstdlib>
++#include <functional>
++#include <condition_variable>
+ #include <array>
+ #include <memory>
+ 
+@@ -210,6 +213,17 @@ struct cvk_command_queue : public _cl_command_queue,
+ 
+     cvk_vulkan_queue_wrapper& vulkan_queue() { return m_vulkan_queue; }
+ 
++    // Asynchronous submission (fence + reaper thread) can overlap host enqueue
++    // with GPU execution.  Profiling queues stay synchronous: their event
++    // completion needs the command's query pool, which is destroyed with it.
++    bool async_submit_enabled() const {
++        static const bool enabled = [] {
++            const char* e = std::getenv("CLVK_ASYNC_SUBMIT");
++            return !(e && e[0] == '0');
++        }();
++        return enabled && !has_property(CL_QUEUE_PROFILING_ENABLE);
++    }
++
+     cvk_device* device() const { return m_device; }
+     cl_command_queue_properties properties() const { return m_properties; }
+     const std::vector<cl_queue_properties>& properties_array() const {
+@@ -234,6 +248,12 @@ struct cvk_command_queue : public _cl_command_queue,
+         TRACE_CNT(group_in_flight_counter, group - 1);
+     }
+ 
++    // Deferred completion (async submission): a command that has submitted GPU
++    // work hands its event(s) here; the reaper thread waits for the fence in
++    // submission order and completes them.  A null fence means "after every
++    // earlier entry" (a barrier: no GPU work of its own).
++    void defer_completion(VkFence fence, std::function<void()> complete);
++
+     cl_int execute_cmds_required_by(cl_uint num_events,
+                                     _cl_event* const* event_list);
+     cl_int execute_cmds_required_by_no_lock(cl_uint num_events,
+@@ -286,6 +306,17 @@ private:
+ 
+     std::vector<std::unique_ptr<cvk_queue_controller>> m_controllers;
+ 
++    struct pending_completion {
++        VkFence fence = VK_NULL_HANDLE;
++        std::function<void()> complete;
++    };
++    std::deque<pending_completion> m_pending;   // m_pending_lock
++    std::mutex m_pending_lock;
++    std::condition_variable m_pending_cv;
++    std::thread m_reaper;
++    bool m_reaper_quit = false;
++    void reaper();
++
+     friend struct cvk_queue_controller;
+     friend struct cvk_queue_controller_batch_parameters;
+ };
+@@ -406,6 +437,7 @@ struct cvk_command_buffer {
+     CHECK_RETURN bool submit_and_wait();
+ 
+     operator VkCommandBuffer() { return m_command_buffer; }
++    VkCommandBuffer handle() const { return m_command_buffer; }
+ 
+ protected:
+     cvk_command_queue_holder m_queue;
+@@ -455,9 +487,21 @@ struct cvk_command {
+ 
+     CHECK_RETURN cl_int execute() {
+ 
+-        // First wait for dependencies
++        // First wait for dependencies.  With async submission this queue's
++        // commands all run in the executor thread in FIFO order, so a
++        // dependency on an event of THIS queue needs no host wait: the GPU
++        // executes in submission order and the event completes through the
++        // reaper.  (Waiting here would block the executor thread until the
++        // earlier command finishes, defeating async submission.)  Events with
++        // completion callbacks (the USM shim's deferred host fills), events of
++        // other queues and user events are still waited for.
+         cl_int status = CL_COMPLETE;
++        const bool async = m_queue->async_submit_enabled();
+         for (auto& ev : m_event_deps) {
++            if (async && !ev->is_user_event() && ev->queue() == &*m_queue &&
++                !ev->has_callbacks()) {
++                continue;
++            }
+             if (ev->wait() != CL_COMPLETE) {
+                 status = CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST;
+             }
+@@ -477,9 +521,14 @@ struct cvk_command {
+ 
+         // When executing batch with many commands, "set_event_status" can take
+         // a while. Trace it to be able to understand it easily.
+-        TRACE_BEGIN("set_event_status");
+-        set_event_status(status);
+-        TRACE_END();
++        // CL_RUNNING was already set before do_action; setting it again would
++        // trip the monotonic-status assert, or regress an event the reaper has
++        // already completed.
++        if (status != CL_RUNNING) {
++            TRACE_BEGIN("set_event_status");
++            set_event_status(status);
++            TRACE_END();
++        }
+         return status;
+     }
+ 
+@@ -649,74 +698,6 @@ private:
+     void* m_hostptr;
+ };
+ 
+-struct cvk_command_copy_buffer final : public cvk_command {
+-
+-    cvk_command_copy_buffer(cvk_command_queue* q, cl_command_type type,
+-                            cvk_buffer* src, cvk_buffer* dst, size_t src_offset,
+-                            size_t dst_offset, size_t size)
+-        : cvk_command(type, q), m_src_buffer(src), m_dst_buffer(dst),
+-          m_src_offset(src_offset), m_dst_offset(dst_offset), m_size(size) {}
+-
+-    const std::vector<cvk_mem*> memory_objects() const override {
+-        return {m_src_buffer, m_dst_buffer};
+-    }
+-
+-private:
+-    CHECK_RETURN cl_int do_action() override final;
+-
+-    cvk_buffer_holder m_src_buffer;
+-    cvk_buffer_holder m_dst_buffer;
+-    size_t m_src_offset;
+-    size_t m_dst_offset;
+-    size_t m_size;
+-};
+-
+-struct cvk_command_copy_buffer_rect final : public cvk_command {
+-    cvk_command_copy_buffer_rect(cvk_command_queue* queue,
+-                                 cvk_buffer* src_buffer, cvk_buffer* dst_buffer,
+-                                 const size_t* src_origin,
+-                                 const size_t* dst_origin, const size_t* region,
+-                                 size_t src_row_pitch, size_t src_slice_pitch,
+-                                 size_t dst_row_pitch, size_t dst_slice_pitch)
+-        : cvk_command(CL_COMMAND_COPY_BUFFER_RECT, queue),
+-          m_copier(src_origin, dst_origin, region, src_row_pitch,
+-                   src_slice_pitch, dst_row_pitch, dst_slice_pitch, 1),
+-          m_src_buffer(src_buffer), m_dst_buffer(dst_buffer) {}
+-
+-    const std::vector<cvk_mem*> memory_objects() const override {
+-        return {m_src_buffer, m_dst_buffer};
+-    }
+-
+-private:
+-    CHECK_RETURN cl_int do_action() override final;
+-
+-    cvk_rectangle_copier m_copier;
+-    cvk_buffer_holder m_src_buffer;
+-    cvk_buffer_holder m_dst_buffer;
+-};
+-
+-struct cvk_command_fill_buffer final : public cvk_command_buffer_base_region {
+-
+-    cvk_command_fill_buffer(cvk_command_queue* q, cvk_buffer* buffer,
+-                            size_t offset, size_t size, const void* pattern,
+-                            size_t pattern_size, cl_command_type type)
+-        : cvk_command_buffer_base_region(q, type, buffer, offset, size),
+-          m_pattern_size(pattern_size) {
+-        memcpy(m_pattern.data(), pattern, pattern_size);
+-    }
+-
+-    const std::vector<cvk_mem*> memory_objects() const override {
+-        return {m_buffer};
+-    }
+-
+-private:
+-    CHECK_RETURN cl_int do_action() override final;
+-
+-    static constexpr int MAX_PATTERN_SIZE = 128;
+-    std::array<char, MAX_PATTERN_SIZE> m_pattern;
+-    size_t m_pattern_size;
+-};
+-
+ struct cvk_command_batchable : public cvk_command {
+     cvk_command_batchable(cl_command_type type, cvk_command_queue* queue)
+         : cvk_command(type, queue), m_query_pool(VK_NULL_HANDLE) {}
+@@ -824,6 +805,88 @@ struct cvk_ndrange {
+     std::array<uint32_t, 3> lws;
+ };
+ 
++// Buffer copies are batchable: consecutive copies are recorded into one Vulkan
++// command buffer (and submitted together), instead of one vkQueueSubmit per
++// copy.  That matters for host-imported (userptr) sources, where every submit
++// makes the kernel validate the whole userptr BO range (the expert-cache fill
++// is ~6000 back-to-back copies).
++struct cvk_command_copy_buffer final : public cvk_command_batchable {
++
++    cvk_command_copy_buffer(cvk_command_queue* q, cl_command_type type,
++                            cvk_buffer* src, cvk_buffer* dst, size_t src_offset,
++                            size_t dst_offset, size_t size)
++        : cvk_command_batchable(type, q), m_src_buffer(src), m_dst_buffer(dst),
++          m_src_offset(src_offset), m_dst_offset(dst_offset), m_size(size) {}
++
++    const std::vector<cvk_mem*> memory_objects() const override {
++        return {m_src_buffer, m_dst_buffer};
++    }
++
++    bool can_be_batched() const override {
++        static const bool on = [] {
++            const char* v = std::getenv("CLVK_BATCH_COPY");
++            return !(v && v[0] == '0');
++        }();
++        return on && cvk_command_batchable::can_be_batched();
++    }
++
++private:
++    CHECK_RETURN cl_int
++    build_batchable_inner(cvk_command_buffer& cmdbuf) override final;
++
++    cvk_buffer_holder m_src_buffer;
++    cvk_buffer_holder m_dst_buffer;
++    size_t m_src_offset;
++    size_t m_dst_offset;
++    size_t m_size;
++};
++
++struct cvk_command_copy_buffer_rect final : public cvk_command {
++    cvk_command_copy_buffer_rect(cvk_command_queue* queue,
++                                 cvk_buffer* src_buffer, cvk_buffer* dst_buffer,
++                                 const size_t* src_origin,
++                                 const size_t* dst_origin, const size_t* region,
++                                 size_t src_row_pitch, size_t src_slice_pitch,
++                                 size_t dst_row_pitch, size_t dst_slice_pitch)
++        : cvk_command(CL_COMMAND_COPY_BUFFER_RECT, queue),
++          m_copier(src_origin, dst_origin, region, src_row_pitch,
++                   src_slice_pitch, dst_row_pitch, dst_slice_pitch, 1),
++          m_src_buffer(src_buffer), m_dst_buffer(dst_buffer) {}
++
++    const std::vector<cvk_mem*> memory_objects() const override {
++        return {m_src_buffer, m_dst_buffer};
++    }
++
++private:
++    CHECK_RETURN cl_int do_action() override final;
++
++    cvk_rectangle_copier m_copier;
++    cvk_buffer_holder m_src_buffer;
++    cvk_buffer_holder m_dst_buffer;
++};
++
++struct cvk_command_fill_buffer final : public cvk_command_buffer_base_region {
++
++    cvk_command_fill_buffer(cvk_command_queue* q, cvk_buffer* buffer,
++                            size_t offset, size_t size, const void* pattern,
++                            size_t pattern_size, cl_command_type type)
++        : cvk_command_buffer_base_region(q, type, buffer, offset, size),
++          m_pattern_size(pattern_size) {
++        memcpy(m_pattern.data(), pattern, pattern_size);
++    }
++
++    const std::vector<cvk_mem*> memory_objects() const override {
++        return {m_buffer};
++    }
++
++private:
++    CHECK_RETURN cl_int do_action() override final;
++
++    static constexpr int MAX_PATTERN_SIZE = 128;
++    std::array<char, MAX_PATTERN_SIZE> m_pattern;
++    size_t m_pattern_size;
++};
++
+ struct cvk_command_kernel final : public cvk_command_batchable {
+ 
+     cvk_command_kernel(cvk_command_queue* q, cvk_kernel* kernel, uint32_t dims,
+@@ -899,6 +962,9 @@ struct cvk_command_batch : public cvk_command {
+ 
+         cvk_debug_fn("add command %p (%s) to batch %p", cmd,
+                      cl_command_type_to_string(cmd->type()), this);
++        if (cmd->type() == CL_COMMAND_COPY_BUFFER) {
++            ++m_copy_buffer_count;
++        }
+         m_commands.emplace_back(cmd);
+ 
+         return ret;
+@@ -911,6 +977,26 @@ struct cvk_command_batch : public cvk_command {
+ 
+     cl_uint batch_size() { return m_commands.size(); }
+ 
++    // Consecutive buffer copies (the expert-cache profile fill queues ~6000 of
++    // them back-to-back) are tracked so the queue can submit a copy-only batch
++    // early and overlap the GPU DMA with the host's next read batch.
++    cl_uint copy_buffer_count() const { return m_copy_buffer_count; }
++    bool all_copy_buffers() const {
++        return m_copy_buffer_count == m_commands.size();
++    }
++
++    // True when the most recently added command's event has completion
++    // callbacks (the USM shim's deferred host fills): commands appended after
++    // it must not share this command buffer, or the GPU could execute them
++    // before the callback has run.
++    bool last_command_has_callbacks() const {
++        if (m_commands.empty()) {
++            return false;
++        }
++        cvk_event* ev = m_commands.back()->event();
++        return ev != nullptr && ev->has_callbacks();
++    }
++
+     CHECK_RETURN cl_int
+     set_profiling_info(cl_profiling_info pinfo) override final {
+         cl_int status = cvk_command::set_profiling_info(pinfo);
+@@ -951,6 +1037,7 @@ private:
+ 
+     std::vector<std::unique_ptr<cvk_command_batchable>> m_commands;
+     std::unique_ptr<cvk_command_buffer> m_command_buffer;
++    cl_uint m_copy_buffer_count = 0;
+ };
+ 
+ struct cvk_command_map_buffer final : public cvk_command_buffer_base_region {
+@@ -1005,7 +1092,17 @@ struct cvk_command_dep : public cvk_command {
+     const std::vector<cvk_mem*> memory_objects() const override { return {}; }
+ 
+ private:
+-    CHECK_RETURN cl_int do_action() override final { return CL_COMPLETE; }
++    // A barrier/marker has no GPU work of its own, but its event must complete
++    // only after everything queued before it: with async submission that is a
++    // deferred completion (the reaper's FIFO), not an immediate CL_COMPLETE.
++    CHECK_RETURN cl_int do_action() override final {
++        if (!m_queue->async_submit_enabled()) {
++            return CL_COMPLETE;
++        }
++        cvk_event_holder ev{m_event};
++        m_queue->defer_completion(VK_NULL_HANDLE, [ev = std::move(ev)]() { ev->set_status(CL_COMPLETE); });
++        return CL_RUNNING;
++    }
+ };
+ 
+ struct cvk_command_buffer_image_copy final : public cvk_command_batchable {
+diff --git a/src/vkutils.hpp b/src/vkutils.hpp
+index b26a5bd..ae521b0 100644
+--- a/src/vkutils.hpp
++++ b/src/vkutils.hpp
+@@ -26,6 +26,8 @@ struct cvk_vulkan_queue_wrapper {
+     cvk_vulkan_queue_wrapper(VkQueue queue, uint32_t family)
+         : m_queue(queue), m_queue_family(family) {}
+ 
++    VkQueue handle() const { return m_queue; }
++
+     cvk_vulkan_queue_wrapper(cvk_vulkan_queue_wrapper&& other) {
+         m_queue = other.m_queue;
+         m_queue_family = other.m_queue_family;
+@@ -37,6 +39,10 @@ struct cvk_vulkan_queue_wrapper {
+     }
+ 
+     CHECK_RETURN VkResult submit(VkCommandBuffer command_buffer) {
++        return submit(command_buffer, VK_NULL_HANDLE);
++    }
++
++    CHECK_RETURN VkResult submit(VkCommandBuffer command_buffer, VkFence fence) {
+         std::lock_guard<std::mutex> lock(m_lock);
+ 
+         VkSubmitInfo submitInfo = {
+@@ -52,7 +58,7 @@ struct cvk_vulkan_queue_wrapper {
+         };
+ 
+         TRACE_BEGIN("vkQueueSubmit");
+-        auto ret = vkQueueSubmit(m_queue, 1, &submitInfo, VK_NULL_HANDLE);
++        auto ret = vkQueueSubmit(m_queue, 1, &submitInfo, fence);
+         TRACE_END();
+         if (ret != VK_SUCCESS) {
+             cvk_error_fn("could not submit work to queue: %s",

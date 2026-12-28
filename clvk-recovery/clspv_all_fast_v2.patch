@@ -1,0 +1,1729 @@
+diff -ruN /tmp/clspv-base/lib/BitcastUtils.cpp /tmp/opencode/clspv-latest/lib/BitcastUtils.cpp
+--- /tmp/clspv-base/lib/BitcastUtils.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/BitcastUtils.cpp	2026-12-20 21:01:44.979077814 +0800
+@@ -198,8 +198,10 @@
+       auto needed_bits = dst_width - bits;
+       // Create a reusable cast to an integer type for this element.
+       if (!ele_int_cast || cast<User>(ele_int_cast)->getOperand(0) != ele) {
+-        ele_int_cast =
+-            builder.CreateBitCast(ele, IntegerType::get(context, ele_width));
++        auto *IntTy = IntegerType::get(context, ele_width);
++        ele_int_cast = ele_ty->isPointerTy()
++                           ? builder.CreatePtrToInt(ele, IntTy)
++                           : builder.CreateBitCast(ele, IntTy);
+       }
+       tmp_value = ele_int_cast;
+       // Some of the bits of this element were previously used, so shift the
+@@ -243,7 +245,11 @@
+     assert(bits <= dst_width);
+     if (bits == dst_width && dst_type != dst->getType()) {
+       // Finally, cast away from the working integer type if necessary.
+-      dst = builder.CreateBitCast(dst, dst_type);
++      if (dst_type->isPointerTy()) {
++        dst = builder.CreateIntToPtr(dst, dst_type);
++      } else {
++        dst = builder.CreateBitCast(dst, dst_type);
++      }
+     }
+   }
+ 
+@@ -259,6 +265,45 @@
+   auto *src_type = src->getType();
+   auto *module = builder.GetInsertBlock()->getParent()->getParent();
+   auto &DL = module->getDataLayout();
++  if (src_type == dst_type) {
++    return src;
++  }
++  if (src_type->isPointerTy() && dst_type->isPointerTy()) {
++    if (src_type->getPointerAddressSpace() ==
++        dst_type->getPointerAddressSpace()) {
++      return builder.CreatePointerCast(src, dst_type);
++    }
++    unsigned SrcAS = src_type->getPointerAddressSpace();
++    unsigned DstAS = dst_type->getPointerAddressSpace();
++    auto IsPhysicalAS = [](unsigned AS) {
++      return AS == clspv::AddressSpace::Global ||
++             AS == clspv::AddressSpace::Constant ||
++             AS == clspv::AddressSpace::Generic;
++    };
++    if (clspv::Option::PhysicalStorageBuffers() && IsPhysicalAS(SrcAS) &&
++        IsPhysicalAS(DstAS)) {
++      auto *IntTy = IntegerType::get(module->getContext(),
++                                     DL.getPointerSizeInBits(SrcAS));
++      Value *IntVal = builder.CreatePtrToInt(src, IntTy);
++      return builder.CreateIntToPtr(IntVal, dst_type);
++    }
++    return builder.CreateAddrSpaceCast(src, dst_type);
++  }
++  if (dst_type->isPointerTy() || src_type->isPointerTy()) {
++    Type *PtrTy = dst_type->isPointerTy() ? dst_type : src_type;
++    unsigned PtrBits =
++        DL.getPointerSizeInBits(PtrTy->getPointerAddressSpace());
++    auto *IntTy = IntegerType::get(module->getContext(), PtrBits);
++    if (dst_type->isPointerTy()) {
++      Value *IntVal = src_type->isPointerTy()
++                          ? builder.CreatePtrToInt(src, IntTy)
++                          : ConvertValue(src, IntTy, builder);
++      return builder.CreateIntToPtr(IntVal, dst_type);
++    } else {
++      Value *IntVal = builder.CreatePtrToInt(src, IntTy);
++      return ConvertValue(IntVal, dst_type, builder);
++    }
++  }
+   if (!src_type->isFirstClassType() || !dst_type->isFirstClassType() ||
+       src_type->isAggregateType() || dst_type->isAggregateType()) {
+     SmallVector<Value *, 8> src_elements;
+diff -ruN /tmp/clspv-base/lib/BuiltinsEnum.h /tmp/opencode/clspv-latest/lib/BuiltinsEnum.h
+--- /tmp/clspv-base/lib/BuiltinsEnum.h	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/BuiltinsEnum.h	2026-12-20 21:01:44.718077129 +0800
+@@ -372,6 +372,8 @@
+   kSubGroupScanInclusiveMax,
+   kSubGroupShuffle,
+   kSubGroupShuffleXor,
++  kIntelSubGroupShuffleDown,
++  kIntelSubGroupShuffleUp,
+   kSubGroupReserveReadPipe,
+   kSubGroupReserveWritePipe,
+   kSubGroupRotate,
+diff -ruN /tmp/clspv-base/lib/BuiltinsMap.inc /tmp/opencode/clspv-latest/lib/BuiltinsMap.inc
+--- /tmp/clspv-base/lib/BuiltinsMap.inc	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/BuiltinsMap.inc	2026-12-20 21:01:44.718264392 +0800
+@@ -1153,6 +1153,10 @@
+         {"sub_group_scan_inclusive_max", Builtins::kSubGroupScanInclusiveMax},
+         {"sub_group_shuffle", Builtins::kSubGroupShuffle},
+         {"sub_group_shuffle_xor", Builtins::kSubGroupShuffleXor},
++        {"intel_sub_group_shuffle", Builtins::kSubGroupShuffle},
++        {"intel_sub_group_shuffle_xor", Builtins::kSubGroupShuffleXor},
++        {"intel_sub_group_shuffle_down", Builtins::kIntelSubGroupShuffleDown},
++        {"intel_sub_group_shuffle_up", Builtins::kIntelSubGroupShuffleUp},
+         {"sub_group_reserve_read_pipe", Builtins::kSubGroupReserveReadPipe},
+         {"sub_group_reserve_write_pipe", Builtins::kSubGroupReserveWritePipe},
+         {"sub_group_rotate", Builtins::kSubGroupRotate},
+diff -ruN /tmp/clspv-base/lib/ClusterConstants.cpp /tmp/opencode/clspv-latest/lib/ClusterConstants.cpp
+--- /tmp/clspv-base/lib/ClusterConstants.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/ClusterConstants.cpp	2026-12-20 21:01:44.273328227 +0800
+@@ -58,8 +58,11 @@
+   SmallVector<GlobalVariable *, 8> dead_global_constants;
+   std::map<Constant *, uint64_t> initializers_alignment;
+   for (GlobalVariable &GV : M.globals()) {
+-    if (GV.hasInitializer() && GV.getType()->getPointerAddressSpace() ==
+-                                   clspv::AddressSpace::Constant) {
++    const unsigned GVAS = GV.getType()->getPointerAddressSpace();
++    const bool is_global_constant =
++        GVAS == clspv::AddressSpace::Global && GV.isConstant();
++    if (GV.hasInitializer() &&
++        (GVAS == clspv::AddressSpace::Constant || is_global_constant)) {
+       // Only keep live __constant variables.
+       if (GV.use_empty()) {
+         dead_global_constants.push_back(&GV);
+@@ -124,16 +127,22 @@
+     }
+ 
+     StructType *type = StructType::get(Context, types);
+-    PointerType *ptr_type =
+-        PointerType::get(Context, clspv::AddressSpace::Constant);
++    unsigned cluster_as = clspv::AddressSpace::Constant;
++    for (GlobalVariable *GV : global_constants) {
++      if (GV->getType()->getPointerAddressSpace() ==
++          clspv::AddressSpace::Global) {
++        cluster_as = clspv::AddressSpace::Global;
++        break;
++      }
++    }
++    PointerType *ptr_type = PointerType::get(Context, cluster_as);
+ 
+     Constant *clustered_initializer =
+         ConstantStruct::get(type, initializers_as_vec);
+     GlobalVariable *clustered_gv = new GlobalVariable(
+         M, type, true, GlobalValue::InternalLinkage, clustered_initializer,
+         clspv::ClusteredConstantsVariableName(), nullptr,
+-        GlobalValue::ThreadLocalMode::NotThreadLocal,
+-        clspv::AddressSpace::Constant);
++        GlobalValue::ThreadLocalMode::NotThreadLocal, cluster_as);
+     assert(clustered_gv);
+     clustered_gv->setAlignment(MaybeAlign(max_alignment));
+ 
+diff -ruN /tmp/clspv-base/lib/CMakeLists.txt /tmp/opencode/clspv-latest/lib/CMakeLists.txt
+--- /tmp/clspv-base/lib/CMakeLists.txt	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/CMakeLists.txt	2026-12-20 21:01:44.297228629 +0800
+@@ -67,6 +67,7 @@
+   ${CMAKE_CURRENT_SOURCE_DIR}/SetImageMetadataPass.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/ThreeElementVectorLoweringPass.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/LowerAddrSpaceCastPass.cpp
++  ${CMAKE_CURRENT_SOURCE_DIR}/LowerHalfPass.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/LowerPrivatePointerPHIPass.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/MultiVersionUBOFunctionsPass.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/NativeMathPass.cpp
+@@ -153,19 +154,22 @@
+   llvm_map_components_to_libnames(CLSPV_LLVM_LINKS ${CLSPV_LLVM_COMPONENTS})
+ 
+   include(${CLSPV_CLANG_CMAKE_DIR}/ClangConfig.cmake)
++  # Distro libclang-cpp is a shared library backed by libLLVM; use the shared
++  # libLLVM here too to avoid duplicate global LLVM state and exit crashes.
++  set(CLSPV_LLVM_LIBS LLVM)
++else()
++  set(CLSPV_LLVM_LIBS LLVMIRReader LLVMLinker ${CLSPV_LLVM_COMPONENTS})
+ endif()
+ 
+ # clspv_c_strings, clspv_glsl, and clspv_reflection are used by SPIRVProducerPass.cpp.
+ add_dependencies(clspv_passes clspv_c_strings clspv_glsl clspv_reflection)
+-target_link_libraries(clspv_passes PRIVATE ${CLSPV_LLVM_COMPONENTS})
++target_link_libraries(clspv_passes PRIVATE ${CLSPV_LLVM_LIBS})
+ 
+ # clspv_baked_opencl_header and clspv_builtin_library are used by Compiler.cpp.
+ add_dependencies(clspv_core clspv_baked_opencl_header clspv_builtin_library clspv64_builtin_library)
+ target_link_libraries(clspv_core PUBLIC clspv_passes)
+ target_link_libraries(clspv_core PRIVATE
+-  LLVMIRReader
+-  LLVMLinker
+-  ${CLSPV_LLVM_COMPONENTS}
++  ${CLSPV_LLVM_LIBS}
+   clangAST
+   clangBasic
+   clangCodeGen
+diff -ruN /tmp/clspv-base/lib/Compiler.cpp /tmp/opencode/clspv-latest/lib/Compiler.cpp
+--- /tmp/clspv-base/lib/Compiler.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/Compiler.cpp	2026-12-20 21:01:45.213985197 +0800
+@@ -743,6 +743,9 @@
+     // ReplaceOpenCLBuiltinPass can generate vec8 and vec16 elements. It needs
+     // to be before the potential LongVectorLoweringPass pass.
+     pm.addPass(clspv::ReplaceOpenCLBuiltinPass());
++    if (!clspv::Option::FP16()) {
++      pm.addPass(clspv::LowerHalfPass());
++    }
+     pm.addPass(clspv::FixupBuiltinsPass());
+     pm.addPass(clspv::ThreeElementVectorLoweringPass());
+ 
+@@ -919,6 +922,9 @@
+     pm.addPass(clspv::SimplifyPointerBitcastPass());
+     pm.addPass(clspv::ReplacePointerBitcastPass());
+     pm.addPass(clspv::SimplifyPointerBitcastPass());
++    if (!clspv::Option::FP16()) {
++      pm.addPass(clspv::LowerHalfPass());
++    }
+ 
+     // This pass mucks with types to point where you shouldn't rely on
+     // DataLayout anymore so leave this right before SPIR-V generation.
+diff -ruN /tmp/clspv-base/lib/LowerAddrSpaceCastPass.cpp /tmp/opencode/clspv-latest/lib/LowerAddrSpaceCastPass.cpp
+--- /tmp/clspv-base/lib/LowerAddrSpaceCastPass.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/LowerAddrSpaceCastPass.cpp	2026-12-20 21:01:45.066453658 +0800
+@@ -18,6 +18,7 @@
+ #include "Constants.h"
+ #include "Types.h"
+ #include "clspv/AddressSpace.h"
++#include "clspv/Option.h"
+ 
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/IRBuilder.h"
+@@ -59,6 +60,9 @@
+   return Ty && Ty->isPointerTy() &&
+          Ty->getPointerAddressSpace() == clspv::AddressSpace::Generic;
+ }
++
++static void FixupMixedAddressSpacePointerPHIs(Module &M);
++
+ } // namespace
+ 
+ PreservedAnalyses clspv::LowerAddrSpaceCastPass::run(Module &M,
+@@ -69,6 +73,7 @@
+     BitcastUtils::RemoveCstExprFromFunction(&F);
+     runOnFunction(F);
+   }
++  FixupMixedAddressSpacePointerPHIs(M);
+   cleanModule(M);
+   FunctionMap.clear();
+ 
+@@ -390,6 +395,175 @@
+   return false;
+ }
+ 
++static bool IsPhysicalPointerAS(unsigned AS) {
++  return AS == clspv::AddressSpace::Global ||
++         AS == clspv::AddressSpace::Constant ||
++         AS == clspv::AddressSpace::Generic;
++}
++
++namespace {
++struct PhiLeafLoad {
++  LoadInst *Load;
++  int64_t Offset;
++};
++
++bool CollectPhiLeafLoads(Value *Ptr, BasicBlock *PhiBB, const DataLayout &DL,
++                         int64_t Offset,
++                         SmallVectorImpl<PhiLeafLoad> &Leaves,
++                         SmallVectorImpl<Instruction *> &Chain) {
++  for (User *U : Ptr->users()) {
++    if (auto *BC = dyn_cast<BitCastInst>(U)) {
++      if (!BC->getType()->isPointerTy() || BC->getParent() != PhiBB) {
++        return false;
++      }
++      Chain.push_back(BC);
++      if (!CollectPhiLeafLoads(BC, PhiBB, DL, Offset, Leaves, Chain)) {
++        return false;
++      }
++    } else if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
++      if (!GEP->hasAllConstantIndices() || GEP->getParent() != PhiBB) {
++        return false;
++      }
++      APInt ConstOffset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
++      if (!GEP->accumulateConstantOffset(DL, ConstOffset)) {
++        return false;
++      }
++      if (ConstOffset.getSignificantBits() > 64) {
++        return false;
++      }
++      Chain.push_back(GEP);
++      if (!CollectPhiLeafLoads(GEP, PhiBB, DL,
++                               Offset + ConstOffset.getSExtValue(), Leaves,
++                               Chain)) {
++        return false;
++      }
++    } else if (auto *LD = dyn_cast<LoadInst>(U)) {
++      if (LD->getParent() != PhiBB || LD->isVolatile() || LD->isAtomic() ||
++          LD->getPointerOperand() != Ptr) {
++        return false;
++      }
++      Leaves.push_back({LD, Offset});
++    } else {
++      return false;
++    }
++  }
++  return true;
++}
++} // namespace
++
++namespace {
++void FixupMixedAddressSpacePointerPHIs(Module &M) {
++  const DataLayout &DL = M.getDataLayout();
++
++  SmallVector<PHINode *, 8> MixedPhis;
++  for (Function &F : M) {
++    for (BasicBlock &BB : F) {
++      for (Instruction &I : BB) {
++        auto *P = dyn_cast<PHINode>(&I);
++        if (!P || !P->getType()->isPointerTy()) {
++          continue;
++        }
++        bool Mixed = false;
++        bool HasNonPhysical = false;
++        bool AllPointers = true;
++        unsigned ResultAS = P->getType()->getPointerAddressSpace();
++        for (Value *V : P->incoming_values()) {
++          if (!V->getType()->isPointerTy()) {
++            AllPointers = false;
++            break;
++          }
++          unsigned AS = V->getType()->getPointerAddressSpace();
++          if (AS != ResultAS) {
++            Mixed = true;
++          }
++          if (!IsPhysicalPointerAS(AS)) {
++            HasNonPhysical = true;
++          }
++        }
++        if (AllPointers && Mixed && HasNonPhysical) {
++          MixedPhis.push_back(P);
++        }
++      }
++    }
++  }
++
++  for (PHINode *P : MixedPhis) {
++    BasicBlock *PhiBB = P->getParent();
++    SmallVector<PhiLeafLoad, 8> Leaves;
++    SmallVector<Instruction *, 16> Chain;
++    if (!CollectPhiLeafLoads(P, PhiBB, DL, 0, Leaves, Chain) ||
++        Leaves.empty()) {
++      continue;
++    }
++
++    bool SafePreds = true;
++    for (unsigned j = 0; j < P->getNumIncomingValues(); ++j) {
++      BasicBlock *Pred = P->getIncomingBlock(j);
++      if (Pred->getTerminator()->getNumSuccessors() != 1) {
++        SafePreds = false;
++        break;
++      }
++    }
++    if (!SafePreds) {
++      continue;
++    }
++
++    unsigned N = P->getNumIncomingValues();
++    SmallVector<SmallVector<Value *, 8>, 8> IncomingVals(Leaves.size());
++
++    for (unsigned li = 0; li < Leaves.size(); ++li) {
++      LoadInst *OldLoad = Leaves[li].Load;
++      Type *LoadTy = OldLoad->getType();
++      Align LoadAlign = OldLoad->getAlign();
++      int64_t Offset = Leaves[li].Offset;
++      for (unsigned j = 0; j < N; ++j) {
++        Value *InPtr = P->getIncomingValue(j);
++        BasicBlock *Pred = P->getIncomingBlock(j);
++        if (isa<PoisonValue>(InPtr) || isa<UndefValue>(InPtr)) {
++          IncomingVals[li].push_back(PoisonValue::get(LoadTy));
++          continue;
++        }
++        IRBuilder<> PredB(Pred->getTerminator());
++        Value *Addr = InPtr;
++        if (Offset != 0) {
++          Addr = PredB.CreateInBoundsGEP(
++              Type::getInt8Ty(M.getContext()), InPtr,
++              ConstantInt::get(Type::getInt64Ty(M.getContext()), Offset));
++        }
++        IncomingVals[li].push_back(
++            PredB.CreateAlignedLoad(LoadTy, Addr, LoadAlign));
++      }
++    }
++
++    for (unsigned li = 0; li < Leaves.size(); ++li) {
++      LoadInst *OldLoad = Leaves[li].Load;
++      IRBuilder<> PhiBuilder(&*PhiBB->getFirstInsertionPt());
++      PHINode *NewPhi = PhiBuilder.CreatePHI(OldLoad->getType(), N);
++      for (unsigned j = 0; j < N; ++j) {
++        NewPhi->addIncoming(IncomingVals[li][j], P->getIncomingBlock(j));
++      }
++      OldLoad->replaceAllUsesWith(NewPhi);
++      OldLoad->eraseFromParent();
++    }
++
++    bool Progress = true;
++    while (Progress) {
++      Progress = false;
++      for (auto *&I : Chain) {
++        if (I && I->use_empty()) {
++          I->eraseFromParent();
++          I = nullptr;
++          Progress = true;
++        }
++      }
++    }
++    if (P->use_empty()) {
++      P->eraseFromParent();
++    }
++  }
++}
++} // namespace
++
+ Value *clspv::LowerAddrSpaceCastPass::visitPHINode(llvm::PHINode &I) {
+   IRBuilder<> B(&I);
+   unsigned N = I.getNumIncomingValues();
+@@ -418,8 +592,50 @@
+   }
+ 
+   if (!HasCommonTy) {
+-    // We don't have a common address space.
+-    llvm_unreachable("PHI nodes with different address spaces are unsupported");
++    // In physical storage buffer mode, generic and global/constant pointers
++    // share the same 64-bit physical representation.  Unify mixed pointer
++    // PHIs to the generic pointer type and convert the concrete incoming
++    // values with ptrtoint/inttoptr (which lowering supports), instead of
++    // leaving a type-inconsistent PHI behind.
++    bool AllPhysicalPointers = clspv::Option::PhysicalStorageBuffers();
++    bool AnyGeneric = false;
++    for (auto *V : Replacements) {
++      if (!V || !V->getType()->isPointerTy() ||
++          !IsPhysicalPointerAS(V->getType()->getPointerAddressSpace())) {
++        AllPhysicalPointers = false;
++        break;
++      }
++      if (V->getType()->getPointerAddressSpace() ==
++          clspv::AddressSpace::Generic) {
++        AnyGeneric = true;
++      }
++    }
++    if (AllPhysicalPointers) {
++      CommonTy = nullptr;
++      if (AnyGeneric) {
++        CommonTy = PointerType::get(I.getContext(), clspv::AddressSpace::Generic);
++      } else {
++        for (auto *V : Replacements) {
++          if (V) {
++            CommonTy = V->getType();
++            break;
++          }
++        }
++      }
++      // Dependent operands will be checked after they are resolved; their
++      // common type is normally the original PHI pointer type (Generic).
++      if (!CommonTy && !DependentOperands.empty()) {
++        CommonTy = I.getType();
++      }
++      HasCommonTy = CommonTy != nullptr;
++    }
++  }
++
++  if (!HasCommonTy) {
++    // Keep the original PHI type; FixupMixedAddressSpacePointerPHIs will
++    // eliminate mixed-address-space pointer PHIs whose uses are loads.
++    CommonTy = I.getType();
++    HasCommonTy = true;
+   }
+ 
+   auto *Phi = B.CreatePHI(CommonTy, N);
+@@ -432,8 +648,29 @@
+     Replacements[i] = visit(Replacements[i]);
+   }
+ 
++  auto CoercePointer = [&](Value *V, BasicBlock *Pred) -> Value * {
++    if (V->getType() == CommonTy) {
++      return V;
++    }
++    if (clspv::Option::PhysicalStorageBuffers() &&
++        V->getType()->isPointerTy() && CommonTy->isPointerTy()) {
++      unsigned SrcAS = V->getType()->getPointerAddressSpace();
++      unsigned DstAS = CommonTy->getPointerAddressSpace();
++      if (IsPhysicalPointerAS(SrcAS) && IsPhysicalPointerAS(DstAS)) {
++        IRBuilder<> PredB(Pred->getTerminator());
++        unsigned Bits = I.getModule()->getDataLayout().getPointerSizeInBits(
++            SrcAS);
++        auto *IntTy = IntegerType::get(I.getContext(), Bits);
++        Value *IntVal = PredB.CreatePtrToInt(V, IntTy);
++        return PredB.CreateIntToPtr(IntVal, CommonTy);
++      }
++    }
++    return V;
++  };
++
+   for (unsigned i = 0; i < I.getNumIncomingValues(); ++i) {
+-    Phi->addIncoming(Replacements[i], I.getIncomingBlock(i));
++    BasicBlock *Pred = I.getIncomingBlock(i);
++    Phi->addIncoming(CoercePointer(Replacements[i], Pred), Pred);
+   }
+ 
+   return Phi;
+diff -ruN /tmp/clspv-base/lib/LowerHalfPass.cpp /tmp/opencode/clspv-latest/lib/LowerHalfPass.cpp
+--- /tmp/clspv-base/lib/LowerHalfPass.cpp	1970-01-01 08:00:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/LowerHalfPass.cpp	2026-12-20 21:01:45.325198099 +0800
+@@ -0,0 +1,448 @@
++// Copyright 2026 The Clspv Authors. All rights reserved.
++
++#include "LowerHalfPass.h"
++
++#include "Constants.h"
++
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/Module.h"
++#include "llvm/IR/Operator.h"
++#include "llvm/Pass.h"
++#include "llvm/Support/raw_ostream.h"
++
++using namespace llvm;
++
++namespace {
++
++Type *HalfBitsType(Type *Ty) {
++  if (Ty->isHalfTy())
++    return Type::getInt16Ty(Ty->getContext());
++  if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
++    if (VT->getElementType()->isHalfTy())
++      return FixedVectorType::get(Type::getInt16Ty(Ty->getContext()),
++                                  VT->getNumElements());
++  }
++  return Ty;
++}
++
++bool ContainsHalf(Type *Ty) {
++  if (Ty->isHalfTy())
++    return true;
++  if (auto *VT = dyn_cast<FixedVectorType>(Ty))
++    return VT->getElementType()->isHalfTy();
++  return false;
++}
++
++// Recursive layout-preserving replacement used for pointer address
++// calculations (GEP source element types) that mention half in aggregates.
++Type *ReplaceHalfInType(Type *Ty) {
++  if (Ty->isHalfTy())
++    return Type::getInt16Ty(Ty->getContext());
++  if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
++    if (VT->getElementType()->isHalfTy())
++      return FixedVectorType::get(Type::getInt16Ty(Ty->getContext()),
++                                  VT->getNumElements());
++    return Ty;
++  }
++  if (auto *AT = dyn_cast<ArrayType>(Ty)) {
++    Type *Elem = ReplaceHalfInType(AT->getElementType());
++    if (Elem != AT->getElementType())
++      return ArrayType::get(Elem, AT->getNumElements());
++    return Ty;
++  }
++  if (auto *ST = dyn_cast<StructType>(Ty)) {
++    bool Changed = false;
++    SmallVector<Type *, 8> Elems;
++    for (Type *ElemTy : ST->elements()) {
++      Type *NewElem = ReplaceHalfInType(ElemTy);
++      Changed |= (NewElem != ElemTy);
++      Elems.push_back(NewElem);
++    }
++    if (Changed)
++      return StructType::get(Ty->getContext(), Elems, ST->isPacked());
++    return Ty;
++  }
++  return Ty;
++}
++
++bool TypeContainsHalf(Type *Ty) {
++  if (Ty->isHalfTy())
++    return true;
++  if (auto *VT = dyn_cast<FixedVectorType>(Ty))
++    return VT->getElementType()->isHalfTy();
++  if (auto *AT = dyn_cast<ArrayType>(Ty))
++    return TypeContainsHalf(AT->getElementType());
++  if (auto *ST = dyn_cast<StructType>(Ty)) {
++    for (Type *ElemTy : ST->elements())
++      if (TypeContainsHalf(ElemTy))
++        return true;
++    return false;
++  }
++  return false;
++}
++
++bool IsHalfBits(Type *Ty) {
++  if (Ty->isIntegerTy(16))
++    return true;
++  if (auto *VT = dyn_cast<FixedVectorType>(Ty))
++    return VT->getElementType()->isIntegerTy(16);
++  return false;
++}
++
++Value *HalfConstantBits(Constant *C) {
++  Type *Ty = C->getType();
++  if (!ContainsHalf(Ty))
++    return nullptr;
++  if (auto *CFP = dyn_cast<ConstantFP>(C)) {
++    if (CFP->getType()->isHalfTy()) {
++      uint64_t Bits = CFP->getValueAPF().bitcastToAPInt().getZExtValue();
++      return ConstantInt::get(Type::getInt16Ty(C->getContext()), Bits);
++    }
++  }
++  if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
++    ElementCount EC = VT->getElementCount();
++    Type *I16 = Type::getInt16Ty(C->getContext());
++    Type *BitsVT = FixedVectorType::get(I16, EC.getKnownMinValue());
++    unsigned N = EC.getKnownMinValue();
++    if (C->isNullValue())
++      return Constant::getNullValue(BitsVT);
++    if (auto *CA = dyn_cast<ConstantAggregate>(C)) {
++      std::vector<Constant *> Elems;
++      Elems.reserve(N);
++      for (unsigned i = 0; i < N; ++i) {
++        auto *Elem = dyn_cast<Constant>(CA->getOperand(i));
++        if (!Elem)
++          return nullptr;
++        Value *Bits = HalfConstantBits(Elem);
++        if (!Bits)
++          return nullptr;
++        Elems.push_back(cast<Constant>(Bits));
++      }
++      return ConstantVector::get(Elems);
++    }
++    if (auto *CDS = dyn_cast<ConstantDataSequential>(C)) {
++      std::vector<Constant *> Elems;
++      Elems.reserve(N);
++      for (unsigned i = 0; i < N; ++i) {
++        Value *Bits = HalfConstantBits(CDS->getElementAsConstant(i));
++        if (!Bits)
++          return nullptr;
++        Elems.push_back(cast<Constant>(Bits));
++      }
++      return ConstantVector::get(Elems);
++    }
++  }
++  if (isa<UndefValue>(C) || isa<PoisonValue>(C))
++    return Constant::getNullValue(HalfBitsType(Ty));
++  return nullptr;
++}
++
++Value *ConvertBitsToFloat(Value *Bits, Type *DstTy, Instruction *InsertBefore) {
++  auto *M = InsertBefore->getParent()->getParent()->getParent();
++  LLVMContext &Ctx = M->getContext();
++  Type *FloatTy = Type::getFloatTy(Ctx);
++  Type *Float2Ty = FixedVectorType::get(FloatTy, 2);
++  FunctionCallee Fn = M->getOrInsertFunction(
++      clspv::UnpackFunction(), FunctionType::get(Float2Ty, Type::getInt32Ty(Ctx), false));
++
++  auto ConvertScalar = [&](Value *Bits16, IRBuilder<> &B) -> Value * {
++    Value *Z = B.CreateZExt(Bits16, Type::getInt32Ty(Ctx));
++    CallInst *Call = B.CreateCall(Fn, {Z});
++    Call->setCallingConv(CallingConv::SPIR_FUNC);
++    return B.CreateExtractElement(Call, B.getInt32(0));
++  };
++
++  IRBuilder<> B(InsertBefore);
++  if (!DstTy->isVectorTy()) {
++    return ConvertScalar(Bits, B);
++  }
++  auto *VecTy = cast<FixedVectorType>(DstTy);
++  Value *Result = PoisonValue::get(VecTy);
++  for (unsigned i = 0; i < VecTy->getNumElements(); ++i) {
++    Value *Elem = B.CreateExtractElement(Bits, (uint64_t)i);
++    Value *F = ConvertScalar(Elem, B);
++    Result = B.CreateInsertElement(Result, F, (uint64_t)i);
++  }
++  return Result;
++}
++
++// Software RNE f32 -> f16, matching the bit-exact helper the engine's kernels use.
++// PackHalf2x16 rounds toward zero on some Vulkan implementations when shaderFloat16
++// is disabled, so lower the conversion explicitly instead of relying on the driver.
++Value *ConvertScalarFloatToBits(Value *FVal, Instruction *InsertBefore) {
++  Value *F = FVal;
++  if (F->getType()->isVectorTy()) {
++    // Caller handles vectors element-wise.
++    llvm_unreachable("scalar expected");
++  }
++  LLVMContext &Ctx = InsertBefore->getContext();
++  Type *I32 = Type::getInt32Ty(Ctx);
++  IRBuilder<> B(InsertBefore);
++  auto C = [&](uint32_t v) { return ConstantInt::get(I32, v); };
++
++  Value *x = B.CreateBitCast(F, I32);
++  Value *sign = B.CreateAnd(B.CreateLShr(x, C(16)), C(0x8000u));
++  Value *rawexp = B.CreateAnd(B.CreateLShr(x, C(23)), C(0xFFu));
++  Value *man = B.CreateAnd(x, C(0x7FFFFFu));
++  Value *exp = B.CreateSub(rawexp, C(112u)); // rawexp - 127 + 15
++
++  // Normal path.
++  Value *h_norm = B.CreateOr(
++      sign, B.CreateOr(B.CreateShl(exp, C(10)), B.CreateLShr(man, C(13))));
++  Value *rem_norm = B.CreateAnd(man, C(0x1FFFu));
++  Value *round_norm = B.CreateOr(
++      B.CreateICmpUGT(rem_norm, C(0x1000u)),
++      B.CreateAnd(B.CreateICmpEQ(rem_norm, C(0x1000u)),
++                  B.CreateICmpNE(B.CreateAnd(h_norm, C(1u)), C(0u))));
++  h_norm = B.CreateSelect(round_norm, B.CreateAdd(h_norm, C(1u)), h_norm);
++
++  // Subnormal path: clamp the shift so speculative lane evaluation cannot create
++  // poison; the result is used only when 0 >= exp >= -10.
++  Value *sh_raw = B.CreateSub(C(14u), exp);
++  Value *sh_lt1 = B.CreateICmpSLT(sh_raw, C(1u));
++  Value *sh_gt31 = B.CreateICmpSGT(sh_raw, C(31u));
++  Value *sh = B.CreateSelect(sh_lt1, C(1u),
++                             B.CreateSelect(sh_gt31, C(31u), sh_raw));
++  Value *m_sub = B.CreateOr(man, C(0x800000u));
++  Value *h_sub = B.CreateAnd(B.CreateLShr(m_sub, sh), C(0x3FFu));
++  Value *one_sh = B.CreateShl(C(1u), sh);
++  Value *half = B.CreateShl(C(1u), B.CreateSub(sh, C(1u)));
++  Value *rem_sub = B.CreateAnd(m_sub, B.CreateSub(one_sh, C(1u)));
++  Value *round_sub = B.CreateOr(
++      B.CreateICmpUGT(rem_sub, half),
++      B.CreateAnd(B.CreateICmpEQ(rem_sub, half),
++                  B.CreateICmpNE(B.CreateAnd(h_sub, C(1u)), C(0u))));
++  h_sub = B.CreateSelect(round_sub, B.CreateAdd(h_sub, C(1u)), h_sub);
++  Value *r_sub = B.CreateOr(sign, h_sub);
++
++  Value *r_under = sign;
++  Value *r_exp_le0 = B.CreateSelect(B.CreateICmpSLT(exp, C(-10)), r_under, r_sub);
++  Value *r_overflow = B.CreateOr(sign, C(0x7C00u));
++  Value *r_finite = B.CreateSelect(B.CreateICmpSGE(exp, C(31)), r_overflow,
++                                   B.CreateSelect(B.CreateICmpSLE(exp, C(0)),
++                                                  r_exp_le0, h_norm));
++  Value *r_inf_nan = B.CreateOr(
++      sign, B.CreateOr(C(0x7C00u),
++                       B.CreateSelect(B.CreateICmpNE(man, C(0u)), C(0x200u),
++                                      C(0u))));
++  Value *r = B.CreateSelect(B.CreateICmpEQ(rawexp, C(0xFFu)), r_inf_nan, r_finite);
++  return B.CreateTrunc(r, Type::getInt16Ty(Ctx));
++}
++
++Value *ConvertFloatToBits(Value *F, Type *BitsTy, Instruction *InsertBefore) {
++  IRBuilder<> B(InsertBefore);
++  if (!BitsTy->isVectorTy()) {
++    return ConvertScalarFloatToBits(F, InsertBefore);
++  }
++  auto *VecTy = cast<FixedVectorType>(BitsTy);
++  Value *Result = PoisonValue::get(VecTy);
++  for (unsigned i = 0; i < VecTy->getNumElements(); ++i) {
++    Value *Elem = B.CreateExtractElement(F, (uint64_t)i);
++    Value *Bits = ConvertScalarFloatToBits(Elem, InsertBefore);
++    Result = B.CreateInsertElement(Result, Bits, (uint64_t)i);
++  }
++  return Result;
++}
++
++Value *ToBitsValue(Value *V, Instruction *InsertBefore) {
++  if (!ContainsHalf(V->getType()))
++    return V;
++  if (auto *C = dyn_cast<Constant>(V))
++    return HalfConstantBits(C);
++  return nullptr;
++}
++
++} // namespace
++
++PreservedAnalyses clspv::LowerHalfPass::run(Module &M,
++                                            ModuleAnalysisManager &) {
++  PreservedAnalyses PA;
++  for (Function &F : M) {
++    if (F.isDeclaration())
++      continue;
++    bool Changed = true;
++    unsigned Iter = 0;
++    while (Changed) {
++      Changed = false;
++      if (++Iter > 1000) {
++        llvm::errs() << "LowerHalfPass: failed to reach fixed point\n";
++        break;
++      }
++      for (BasicBlock &BB : F) {
++        for (auto It = BB.begin(), E = BB.end(); It != E;) {
++          Instruction *I = &*It++;
++          if (auto *LI = dyn_cast<LoadInst>(I)) {
++            if (ContainsHalf(LI->getType())) {
++              Type *NT = HalfBitsType(LI->getType());
++              IRBuilder<> B(LI);
++              LoadInst *NL = B.CreateLoad(NT, LI->getPointerOperand(),
++                                           LI->isVolatile(), LI->getName());
++              NL->setAlignment(LI->getAlign());
++              NL->copyMetadata(*LI);
++              LI->replaceAllUsesWith(NL);
++              LI->eraseFromParent();
++              Changed = true;
++            }
++          } else if (auto *SI = dyn_cast<StoreInst>(I)) {
++            Value *Val = SI->getValueOperand();
++            if (ContainsHalf(Val->getType())) {
++              Value *Bits = ToBitsValue(Val, SI);
++              if (!Bits)
++                continue;
++              SI->setOperand(0, Bits);
++              Changed = true;
++            }
++          } else if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
++            Type *SrcTy = GEP->getSourceElementType();
++            if (TypeContainsHalf(SrcTy)) {
++              Type *NewSrcTy = ReplaceHalfInType(SrcTy);
++              SmallVector<Value *, 8> Idxs(GEP->indices());
++              IRBuilder<> B(GEP);
++              auto *NG = B.CreateGEP(NewSrcTy, GEP->getPointerOperand(), Idxs,
++                                     "", GEP->isInBounds());
++              GEP->replaceAllUsesWith(NG);
++              GEP->eraseFromParent();
++              Changed = true;
++            }
++          } else if (auto *BI = dyn_cast<BitCastInst>(I)) {
++            Value *Src = BI->getOperand(0);
++            if (ContainsHalf(Src->getType()) || ContainsHalf(BI->getType())) {
++              Value *Bits = ToBitsValue(Src, BI);
++              if (!Bits)
++                continue;
++              Type *DstBits = HalfBitsType(BI->getType());
++              Value *NewVal = Bits;
++              if (Bits->getType() != DstBits) {
++                if (Bits->getType()->getPrimitiveSizeInBits() !=
++                    DstBits->getPrimitiveSizeInBits())
++                  continue;
++                NewVal = new BitCastInst(Bits, DstBits, "", BI->getIterator());
++              }
++              BI->replaceAllUsesWith(NewVal);
++              BI->eraseFromParent();
++              Changed = true;
++            }
++          } else if (auto *FE = dyn_cast<FPExtInst>(I)) {
++            Value *Src = FE->getOperand(0);
++            if (ContainsHalf(Src->getType()) || IsHalfBits(Src->getType())) {
++              Value *Bits = ToBitsValue(Src, FE);
++              if (!Bits)
++                continue;
++              Value *NewVal = ConvertBitsToFloat(Bits, FE->getType(), FE);
++              FE->replaceAllUsesWith(NewVal);
++              FE->eraseFromParent();
++              Changed = true;
++            }
++          } else if (auto *FT = dyn_cast<FPTruncInst>(I)) {
++            Type *DstTy = FT->getType();
++            if (ContainsHalf(DstTy) || IsHalfBits(DstTy)) {
++              Type *BitsTy = HalfBitsType(DstTy);
++              Value *NewVal =
++                  ConvertFloatToBits(FT->getOperand(0), BitsTy, FT);
++              FT->replaceAllUsesWith(NewVal);
++              FT->eraseFromParent();
++              Changed = true;
++            }
++          } else if (auto *PHI = dyn_cast<PHINode>(I)) {
++            if (ContainsHalf(PHI->getType())) {
++              Type *BitsTy = HalfBitsType(PHI->getType());
++              bool Ready = true;
++              for (unsigned i = 0; i < PHI->getNumIncomingValues(); ++i) {
++                Value *Inc = PHI->getIncomingValue(i);
++                if (ContainsHalf(Inc->getType()) && !ToBitsValue(Inc, PHI))
++                  Ready = false;
++              }
++              if (!Ready)
++                continue;
++              SmallVector<std::pair<Value *, BasicBlock *>, 8> Incoming;
++              for (unsigned i = 0; i < PHI->getNumIncomingValues(); ++i) {
++                Value *Inc = PHI->getIncomingValue(i);
++                if (ContainsHalf(Inc->getType()))
++                  Inc = ToBitsValue(Inc, PHI);
++                Incoming.emplace_back(Inc, PHI->getIncomingBlock(i));
++              }
++              PHINode *NewPhi = PHINode::Create(BitsTy, PHI->getNumIncomingValues(),
++                                                PHI->getName(), PHI->getIterator());
++              for (auto &P : Incoming)
++                NewPhi->addIncoming(P.first, P.second);
++              PHI->replaceAllUsesWith(NewPhi);
++              PHI->eraseFromParent();
++              Changed = true;
++            }
++          } else if (auto *SI = dyn_cast<SelectInst>(I)) {
++            if (ContainsHalf(SI->getType())) {
++              Value *T = SI->getTrueValue();
++              Value *Fv = SI->getFalseValue();
++              if (ContainsHalf(T->getType()))
++                T = ToBitsValue(T, SI);
++              if (ContainsHalf(Fv->getType()))
++                Fv = ToBitsValue(Fv, SI);
++              if (!T || !Fv)
++                continue;
++              Type *BitsTy = HalfBitsType(SI->getType());
++              if (T->getType() != BitsTy || Fv->getType() != BitsTy)
++                continue;
++              SelectInst *NS = SelectInst::Create(SI->getCondition(), T, Fv,
++                                                  SI->getName(), SI->getIterator());
++              SI->replaceAllUsesWith(NS);
++              SI->eraseFromParent();
++              Changed = true;
++            }
++          } else if (auto *EE = dyn_cast<ExtractElementInst>(I)) {
++            if (ContainsHalf(EE->getType())) {
++              Value *Vec = EE->getVectorOperand();
++              if (ContainsHalf(Vec->getType())) {
++                Value *Bits = ToBitsValue(Vec, EE);
++                if (!Bits)
++                  continue;
++                Value *NE = ExtractElementInst::Create(Bits, EE->getIndexOperand(),
++                                                       "", EE->getIterator());
++                EE->replaceAllUsesWith(NE);
++                EE->eraseFromParent();
++                Changed = true;
++              } else if (IsHalfBits(Vec->getType())) {
++                Value *NE = ExtractElementInst::Create(Vec, EE->getIndexOperand(),
++                                                       "", EE->getIterator());
++                EE->replaceAllUsesWith(NE);
++                EE->eraseFromParent();
++                Changed = true;
++              }
++            }
++          } else if (auto *IE = dyn_cast<InsertElementInst>(I)) {
++            if (ContainsHalf(IE->getType())) {
++              Value *Vec = IE->getOperand(0);
++              Value *Elem = IE->getOperand(1);
++              if (IsHalfBits(Vec->getType()) && ContainsHalf(Elem->getType())) {
++                Value *Bits = ToBitsValue(Elem, IE);
++                if (!Bits)
++                  continue;
++                InsertElementInst *NI = InsertElementInst::Create(
++                    Vec, Bits, IE->getOperand(2), "", IE->getIterator());
++                IE->replaceAllUsesWith(NI);
++                IE->eraseFromParent();
++                Changed = true;
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++
++  // Report any remaining half-typed values hidden in function signatures.
++  for (Function &F : M) {
++    if (ContainsHalf(F.getReturnType())) {
++      llvm::errs() << "LowerHalfPass: unsupported half return in function "
++                   << F.getName() << "\n";
++    }
++    for (auto &Arg : F.args()) {
++      if (ContainsHalf(Arg.getType())) {
++        llvm::errs() << "LowerHalfPass: unsupported half argument in function "
++                     << F.getName() << "\n";
++      }
++    }
++  }
++  return PA;
++}
+diff -ruN /tmp/clspv-base/lib/LowerHalfPass.h /tmp/opencode/clspv-latest/lib/LowerHalfPass.h
+--- /tmp/clspv-base/lib/LowerHalfPass.h	1970-01-01 08:00:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/LowerHalfPass.h	2026-12-20 21:01:44.283220905 +0800
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Clspv Authors. All rights reserved.
++
++#include "llvm/IR/Module.h"
++#include "llvm/IR/PassManager.h"
++
++#ifndef _CLSPV_LIB_LOWER_HALF_PASS_H
++#define _CLSPV_LIB_LOWER_HALF_PASS_H
++
++namespace clspv {
++struct LowerHalfPass : llvm::OptionalPassInfoMixin<LowerHalfPass> {
++  llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &);
++};
++} // namespace clspv
++
++#endif
+diff -ruN /tmp/clspv-base/lib/NormalizeGlobalVariable.cpp /tmp/opencode/clspv-latest/lib/NormalizeGlobalVariable.cpp
+--- /tmp/clspv-base/lib/NormalizeGlobalVariable.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/NormalizeGlobalVariable.cpp	2026-12-20 21:01:45.001859851 +0800
+@@ -198,6 +198,122 @@
+ }
+ 
+ // Normalize the users of |GV|.
++// Retype Workgroup global byte arrays to a full-size element type used
++// directly by pointer arithmetic on the variable.  SPIR-V logical pointers
++// cannot be bitcast between pointee types, and mixed accesses to a byte-array
++// Workgroup variable can leave atomics or other unhandled users with a
++// mismatched pointer type.
++void NormalizeWorkgroupByteArrays(Module &M) {
++  const DataLayout &DL = M.getDataLayout();
++
++  auto IsDerivedFromGV = [](Value *V, GlobalVariable *GV) {
++    SmallPtrSet<Value *, 8> Visited;
++    while (V && Visited.insert(V).second) {
++      if (V == GV)
++        return true;
++      if (auto *BC = dyn_cast<BitCastInst>(V)) {
++        V = BC->getOperand(0);
++      } else if (auto *AC = dyn_cast<AddrSpaceCastInst>(V)) {
++        V = AC->getOperand(0);
++      } else if (auto *CE = dyn_cast<ConstantExpr>(V)) {
++        if (CE->getOpcode() == Instruction::BitCast ||
++            CE->getOpcode() == Instruction::AddrSpaceCast) {
++          V = CE->getOperand(0);
++        } else {
++          break;
++        }
++      } else {
++        break;
++      }
++    }
++    return false;
++  };
++
++  SmallVector<GlobalVariable *, 8> Workgroups;
++  for (auto &GV : M.globals()) {
++    if (GV.getAddressSpace() != clspv::AddressSpace::Local)
++      continue;
++    auto *ArrTy = dyn_cast<ArrayType>(GV.getValueType());
++    if (!ArrTy || !ArrTy->getElementType()->isIntegerTy(8))
++      continue;
++    Workgroups.push_back(&GV);
++  }
++
++  for (auto *GV : Workgroups) {
++    Type *GVTy = GV->getValueType();
++    uint64_t GVTySize = DL.getTypeStoreSize(GVTy);
++    if (!GVTySize)
++      continue;
++
++    SmallPtrSet<Type *, 4> Candidates;
++    auto AddCandidate = [&](Type *Ty) {
++      if (Ty && DL.getTypeStoreSize(Ty) == GVTySize &&
++          DL.getTypeAllocSize(Ty) == DL.getTypeAllocSize(GVTy)) {
++        Candidates.insert(Ty);
++      }
++    };
++
++    for (Function &F : M) {
++      for (BasicBlock &BB : F) {
++        for (Instruction &I : BB) {
++          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
++            if (IsDerivedFromGV(GEP->getPointerOperand(), GV)) {
++              AddCandidate(GEP->getSourceElementType());
++            }
++          } else if (auto *LD = dyn_cast<LoadInst>(&I)) {
++            if (IsDerivedFromGV(LD->getPointerOperand(), GV)) {
++              AddCandidate(LD->getType());
++            }
++          } else if (auto *ST = dyn_cast<StoreInst>(&I)) {
++            if (IsDerivedFromGV(ST->getPointerOperand(), GV)) {
++              AddCandidate(ST->getValueOperand()->getType());
++            }
++          } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
++            if (IsDerivedFromGV(RMW->getPointerOperand(), GV)) {
++              AddCandidate(RMW->getValOperand()->getType());
++            }
++          } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
++            if (IsDerivedFromGV(CX->getPointerOperand(), GV)) {
++              AddCandidate(CX->getCompareOperand()->getType());
++            }
++          }
++        }
++      }
++    }
++
++    if (Candidates.size() != 1)
++      continue;
++    Type *NewTy = *Candidates.begin();
++    if (NewTy == GVTy)
++      continue;
++    if (isa<FunctionType>(NewTy) || NewTy->isVoidTy())
++      continue;
++
++    Constant *NewInit = nullptr;
++    if (GV->hasInitializer()) {
++      Constant *Init = GV->getInitializer();
++      if (isa<PoisonValue>(Init))
++        NewInit = PoisonValue::get(NewTy);
++      else if (isa<UndefValue>(Init))
++        NewInit = UndefValue::get(NewTy);
++      else if (Init->isNullValue())
++        NewInit = Constant::getNullValue(NewTy);
++      else
++        continue;
++    }
++
++    auto *NewGV = new GlobalVariable(
++        M, NewTy, GV->isConstant(), GV->getLinkage(), NewInit, "",
++        nullptr, GV->getThreadLocalMode(), GV->getAddressSpace(),
++        GV->isExternallyInitialized());
++    NewGV->takeName(GV);
++    NewGV->setAlignment(GV->getAlign());
++    NewGV->setUnnamedAddr(GV->getUnnamedAddr());
++    GV->replaceAllUsesWith(NewGV);
++    GV->eraseFromParent();
++  }
++}
++
+ void NormalizeVariableUsers(GlobalVariable *GV) {
+   SmallVector<User *, 8> users(GV->users());
+   DenseMap<Type *, GlobalVariable *> reuse;
+@@ -310,6 +426,7 @@
+ }
+ 
+ void NormalizeGlobalVariables(Module &M) {
++  NormalizeWorkgroupByteArrays(M);
+   SmallVector<GlobalVariable *, 8> globals;
+   for (auto &GV : M.globals()) {
+     if (GV.hasInitializer() && GV.getType()->getPointerAddressSpace() ==
+diff -ruN /tmp/clspv-base/lib/Passes.h /tmp/opencode/clspv-latest/lib/Passes.h
+--- /tmp/clspv-base/lib/Passes.h	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/Passes.h	2026-12-20 21:01:44.297285318 +0800
+@@ -39,6 +39,7 @@
+ #include "LogicalPointerToIntPass.h"
+ #include "LongVectorLoweringPass.h"
+ #include "LowerAddrSpaceCastPass.h"
++#include "LowerHalfPass.h"
+ #include "LowerPrivatePointerPHIPass.h"
+ #include "MultiVersionUBOFunctionsPass.h"
+ #include "NativeMathPass.h"
+diff -ruN /tmp/clspv-base/lib/PushConstant.cpp /tmp/opencode/clspv-latest/lib/PushConstant.cpp
+--- /tmp/clspv-base/lib/PushConstant.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/PushConstant.cpp	2026-12-20 21:01:44.598295883 +0800
+@@ -196,8 +196,11 @@
+ 
+   bool moduleHasGlobals = false;
+   for (GlobalVariable &GV : M.globals()) {
+-    if (GV.hasInitializer() && GV.getType()->getPointerAddressSpace() ==
+-                                   clspv::AddressSpace::Constant) {
++    const unsigned AS = GV.getType()->getPointerAddressSpace();
++    const bool is_global_constant =
++        AS == clspv::AddressSpace::Global && GV.isConstant();
++    if (GV.hasInitializer() &&
++        (AS == clspv::AddressSpace::Constant || is_global_constant)) {
+       if (!GV.use_empty()) {
+         moduleHasGlobals = true;
+         break;
+diff -ruN /tmp/clspv-base/lib/ReplaceOpenCLBuiltinPass.cpp /tmp/opencode/clspv-latest/lib/ReplaceOpenCLBuiltinPass.cpp
+--- /tmp/clspv-base/lib/ReplaceOpenCLBuiltinPass.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/ReplaceOpenCLBuiltinPass.cpp	2026-12-20 21:01:45.229136436 +0800
+@@ -1279,6 +1279,13 @@
+     // or Workgroup depending on the type of barrier.
+     Value *MemoryScope =
+         subgroup ? ConstantScopeSubgroup : ConstantScopeWorkgroup;
++    if (!subgroup && CI->arg_size() == 1) {
++      bool MayBeGlobal = true;
++      if (auto *C = dyn_cast<ConstantInt>(Arg))
++        MayBeGlobal = (C->getZExtValue() & MemFence::CLK_GLOBAL_MEM_FENCE) != 0;
++      if (MayBeGlobal)
++        MemoryScope = ConstantScopeDevice;
++    }
+     if (CI->data_operands_size() > 1) {
+       enum {
+         CL_MEMORY_SCOPE_WORKGROUP = 0x1,
+@@ -1331,6 +1338,8 @@
+         ConstantInt::get(Arg->getType(), MemFence::CLK_IMAGE_MEM_FENCE);
+     const auto ConstantMemorySemantics =
+         ConstantInt::get(Arg->getType(), ApplyMemoryModelSemantics(semantics));
++    const auto ConstantScopeDevice =
++        ConstantInt::get(Arg->getType(), spv::ScopeDevice);
+     const auto ConstantScopeWorkgroup =
+         ConstantInt::get(Arg->getType(), spv::ScopeWorkgroup);
+ 
+@@ -1368,6 +1377,16 @@
+ 
+     Value *MemOrder = ConstantMemorySemantics;
+     Value *MemScope = ConstantScopeWorkgroup;
++    // A global-memory fence may order accesses between work-groups (the
++    // SPIR-V frontends lower device-scope memory barriers to mem_fence with
++    // CLK_GLOBAL_MEM_FENCE). Workgroup scope would drop that ordering.
++    if (CI->arg_size() == 1) {
++      bool MayBeGlobal = true;
++      if (auto *C = dyn_cast<ConstantInt>(Arg))
++        MayBeGlobal = (C->getZExtValue() & MemFence::CLK_GLOBAL_MEM_FENCE) != 0;
++      if (MayBeGlobal)
++        MemScope = ConstantScopeDevice;
++    }
+     IRBuilder<> builder(CI);
+     if (CI->arg_size() > 1) {
+       MemOrder = MemoryOrderSemantics(CI->getArgOperand(1), false, CI,
+diff -ruN /tmp/clspv-base/lib/ReplacePointerBitcastPass.cpp /tmp/opencode/clspv-latest/lib/ReplacePointerBitcastPass.cpp
+--- /tmp/clspv-base/lib/ReplacePointerBitcastPass.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/ReplacePointerBitcastPass.cpp	2026-12-20 21:01:44.658541773 +0800
+@@ -45,7 +45,7 @@
+ // TODO: It should be safe to leave these bitcasts as-is, but replacing them
+ // anyway helps work around Vulkan driver bugs
+ cl::opt<bool> ReplacePhysicalPointerBitcasts(
+-    "replace-physical-pointer-bitcasts", cl::init(true), cl::Hidden,
++    "replace-physical-pointer-bitcasts", cl::init(false), cl::Hidden,
+     cl::desc("Try to remove pointer bitcasts in physical address spaces"));
+ 
+ } // namespace
+diff -ruN /tmp/clspv-base/lib/SimplifyPointerBitcastPass.cpp /tmp/opencode/clspv-latest/lib/SimplifyPointerBitcastPass.cpp
+--- /tmp/clspv-base/lib/SimplifyPointerBitcastPass.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/SimplifyPointerBitcastPass.cpp	2026-12-20 21:01:45.220090995 +0800
+@@ -486,7 +486,7 @@
+             Idxs.push_back(GEP->getOperand(1));
+           } else {
+             Idxs.push_back(
+-                Builder.CreateAdd(GEPIdxOp, *(OtherGEP->op_end() - 1)));
++                CreateAdd(Builder, GEPIdxOp, *(OtherGEP->op_end() - 1)));
+           }
+         } else {
+           int64_t cstVal;
+@@ -495,7 +495,7 @@
+           ExtractOffsetFromGEP(M.getDataLayout(), Builder, OtherGEP, cstVal,
+                                dynVal, smallerBitWidths);
+           if (CstGEPIdxOp) {
+-            cstVal += CstGEPIdxOp->getZExtValue();
++            cstVal += CstGEPIdxOp->getSExtValue();
+           } else if (dynVal) {
+             dynVal = CreateAdd(Builder, dynVal, GEPIdxOp);
+           } else {
+@@ -847,6 +847,28 @@
+     GetElementPtrInst *src_gep =
+         cast<GetElementPtrInst>(inst_gep->getPointerOperand());
+ 
++    // Do not undo a typed GEP that directly feeds a matching typed load,
++    // store or atomic. runOnUpgradeableConstantCasts deliberately upgrades
++    // byte-array GEPs for such accesses; flattening it back to the base GEP's
++    // type makes the two passes ping-pong forever.
++    Type *ResultTy = inst_gep->getResultElementType();
++    bool TypedAccess = false;
++    for (User *U : inst_gep->users()) {
++      if (auto *LI = dyn_cast<LoadInst>(U)) {
++        TypedAccess |= LI->getPointerOperand() == inst_gep &&
++                       LI->getType() == ResultTy;
++      } else if (auto *SI = dyn_cast<StoreInst>(U)) {
++        TypedAccess |= SI->getPointerOperand() == inst_gep &&
++                       SI->getValueOperand()->getType() == ResultTy;
++      } else if (auto *RMW = dyn_cast<AtomicRMWInst>(U)) {
++        TypedAccess |= RMW->getPointerOperand() == inst_gep &&
++                       RMW->getType() == ResultTy;
++      }
++    }
++    if (TypedAccess) {
++      continue;
++    }
++
+     IRBuilder<> Builder{inst_gep};
+     SmallVector<Value *> Idxs;
+     Value *src;
+@@ -900,7 +922,7 @@
+         }
+         CstVal += srcCstVal;
+         if (DynVal && srcDynVal) {
+-          DynVal = Builder.CreateAdd(DynVal, srcDynVal);
++          DynVal = CreateAdd(Builder, DynVal, srcDynVal);
+         } else if (srcDynVal) {
+           DynVal = srcDynVal;
+         }
+@@ -1091,6 +1113,22 @@
+     };
+     dest_ty = findBiggerTyToUpdate(dest_ty);
+     if (dest_ty != source_ty) {
++      // If this GEP feeds another GEP that interprets the pointer with a
++      // different source element type, retyping it here makes that other GEP
++      // an implicit cast again and the two upgrades can oscillate forever.
++      bool ConflictingGEPUser = false;
++      for (User *U : gep->users()) {
++        if (auto *UG = dyn_cast<GetElementPtrInst>(U)) {
++          if (UG->getPointerOperand() == gep &&
++              UG->getSourceElementType() != dest_ty) {
++            ConflictingGEPUser = true;
++            break;
++          }
++        }
++      }
++      if (ConflictingGEPUser) {
++        return;
++      }
+       WorklistGEPs.insert(gep);
+       Worklist.push_back({I, cstVal, dynVal, smallerBitWidths, dest_ty, gep,
+                           knownMultiple, op_num});
+diff -ruN /tmp/clspv-base/lib/SPIRVProducerPass.cpp /tmp/opencode/clspv-latest/lib/SPIRVProducerPass.cpp
+--- /tmp/clspv-base/lib/SPIRVProducerPass.cpp	2026-12-16 16:49:00.000000000 +0800
++++ /tmp/opencode/clspv-latest/lib/SPIRVProducerPass.cpp	2026-12-20 21:01:45.194150109 +0800
+@@ -35,6 +35,8 @@
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/Dominators.h"
+ #include "llvm/IR/Instructions.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/NoFolder.h"
+ #include "llvm/IR/Intrinsics.h"
+ #include "llvm/IR/Metadata.h"
+ #include "llvm/IR/Module.h"
+@@ -270,6 +272,41 @@
+   SPIRVOperandVec Operands;
+ };
+ 
++static uint32_t LargestScalarByteSize(llvm::Type *Ty) {
++  if (!Ty) {
++    return 1;
++  }
++  if (auto *VT = dyn_cast<llvm::FixedVectorType>(Ty)) {
++    Ty = VT->getElementType();
++  }
++  if (Ty->isIntegerTy()) {
++    return std::max<uint32_t>(1, (Ty->getIntegerBitWidth() + 7) / 8);
++  }
++  if (Ty->isHalfTy()) {
++    return 2;
++  }
++  if (Ty->isFloatTy()) {
++    return 4;
++  }
++  if (Ty->isDoubleTy()) {
++    return 8;
++  }
++  if (auto *AT = dyn_cast<llvm::ArrayType>(Ty)) {
++    return LargestScalarByteSize(AT->getElementType());
++  }
++  if (auto *ST = dyn_cast<llvm::StructType>(Ty)) {
++    uint32_t Result = 1;
++    for (auto *Elem : ST->elements()) {
++      Result = std::max(Result, LargestScalarByteSize(Elem));
++    }
++    return Result;
++  }
++  if (Ty->isPointerTy()) {
++    return 8;
++  }
++  return 1;
++}
++
+ struct SPIRVProducerPassImpl {
+ 
+   // Struct to handle generation of ArrayStride decorations.
+@@ -444,6 +481,8 @@
+   SPIRVID getSPIRVType(Type *Ty, bool needs_layout);
+   SPIRVID getSPIRVType(Type *Ty);
+   SPIRVID getSPIRVConstant(Constant *Cst, Type *TyHint = nullptr);
++  SPIRVID getSPIRVLayoutConstant(Constant *Cst, bool needs_layout,
++                                 DenseMap<Constant *, SPIRVID> &cache);
+   SPIRVID getSPIRVInt32Constant(uint32_t CstVal);
+   SPIRVID getSPIRVInt64Constant(uint64_t CstVal);
+   // Lookup SPIRVID of llvm::Value, may create Constant.
+@@ -1022,6 +1061,53 @@
+   }
+ }
+ 
++static void LowerPhysicalPointerNullsInFunction(Function &F) {
++  if (!clspv::Option::PhysicalStorageBuffers()) {
++    return;
++  }
++  auto IsPhysicalAS = [](unsigned AS) {
++    return AS == clspv::AddressSpace::Global ||
++           AS == clspv::AddressSpace::Constant ||
++           AS == clspv::AddressSpace::Generic;
++  };
++  auto &Ctx = F.getContext();
++  DenseSet<unsigned> NeededAS;
++  for (Instruction &I : instructions(F)) {
++    for (Use &U : I.operands()) {
++      auto *C = dyn_cast<ConstantPointerNull>(U.get());
++      if (C && C->getType()->isPointerTy()) {
++        unsigned AS = C->getType()->getPointerAddressSpace();
++        if (IsPhysicalAS(AS)) {
++          NeededAS.insert(AS);
++        }
++      }
++    }
++  }
++  if (NeededAS.empty()) {
++    return;
++  }
++  IRBuilder<NoFolder> B(&*F.getEntryBlock().getFirstInsertionPt());
++  DenseMap<unsigned, Value *> NullPtrs;
++  auto *Int64Ty = Type::getInt64Ty(Ctx);
++  Value *Zero64 = ConstantInt::get(Int64Ty, 0);
++  for (unsigned AS : NeededAS) {
++    NullPtrs[AS] =
++        B.CreateIntToPtr(Zero64, PointerType::get(Ctx, AS), "null.phys");
++  }
++  for (Instruction &I : instructions(F)) {
++    for (Use &U : I.operands()) {
++      auto *C = dyn_cast<ConstantPointerNull>(U.get());
++      if (C && C->getType()->isPointerTy()) {
++        unsigned AS = C->getType()->getPointerAddressSpace();
++        auto It = NullPtrs.find(AS);
++        if (It != NullPtrs.end()) {
++          U.set(It->second);
++        }
++      }
++    }
++  }
++}
++
+ PreservedAnalyses SPIRVProducerPass::run(Module &M,
+                                          ModuleAnalysisManager &MAM) {
+   SPIRVProducerPassImpl impl(out, outputCInitList, MAM, has_error, output_log);
+@@ -1102,6 +1188,7 @@
+     }
+     // We do not wish to deal with any constexpr
+     BitcastUtils::RemoveCstExprFromFunction(&F);
++    LowerPhysicalPointerNullsInFunction(F);
+     // Generate Function Prologue.
+     GenerateFuncPrologue(F);
+ 
+@@ -1240,7 +1327,9 @@
+       } else {
+         RehomeGVList.push_back(&GV);
+       }
+-    } else if (GV.getType()->getAddressSpace() == AddressSpace::Constant) {
++    } else if (GV.getType()->getAddressSpace() == AddressSpace::Constant ||
++               (GV.getType()->getAddressSpace() == AddressSpace::Global &&
++                GV.getName() == clspv::ClusteredConstantsVariableName())) {
+       if (GV.use_empty() &&
+           GV.getName() != clspv::ClusteredConstantsVariableName()) {
+         DeadGVList.push_back(&GV);
+@@ -1534,7 +1623,10 @@
+       PointerType *PTy = cast<PointerType>(GV.getType());
+       const auto AS = PTy->getAddressSpace();
+       const bool module_scope_constant_external_init =
+-          (AS == AddressSpace::Constant) && GV.hasInitializer();
++          (AS == AddressSpace::Constant ||
++           (AS == AddressSpace::Global &&
++            GV.getName() == clspv::ClusteredConstantsVariableName())) &&
++          GV.hasInitializer();
+       const spv::BuiltIn BuiltinType = GetBuiltin(GV.getName());
+       if (module_scope_constant_external_init &&
+           spv::BuiltInMax == BuiltinType) {
+@@ -1834,6 +1926,11 @@
+   case AddressSpace::Private:
+     return spv::StorageClassFunction;
+   case AddressSpace::Global:
++  case AddressSpace::Generic:
++    // In physical-storage-buffer mode, any generic pointer surviving the
++    // address-space lowering pass is a physical global address (DPC++ stores
++    // generic pointers in private arrays but they originate from global
++    // kernel arguments).
+     return GetStorageBufferClass();
+   case AddressSpace::Constant:
+     return clspv::Option::ConstantArgsInUniformBuffer()
+@@ -2065,6 +2162,7 @@
+   case AddressSpace::PushConstant:
+   case AddressSpace::Uniform:
+   case AddressSpace::StorageBuffer:
++  case AddressSpace::Generic:
+   case AddressSpace::Global:
+   case AddressSpace::Constant:
+     return true;
+@@ -2679,6 +2777,12 @@
+   return getSPIRVValue(Cst);
+ }
+ 
++SPIRVID SPIRVProducerPassImpl::getSPIRVInt64Constant(uint64_t CstVal) {
++  Type *i64 = Type::getInt64Ty(module->getContext());
++  Constant *Cst = ConstantInt::get(i64, CstVal);
++  return getSPIRVValue(Cst);
++}
++
+ SPIRVID SPIRVProducerPassImpl::getSPIRVConstant(Constant *C, Type *TyHint) {
+   ValueMapType &VMap = getValueMap();
+   const bool hack_undef = clspv::Option::HackUndef();
+@@ -2893,6 +2997,50 @@
+   return RID;
+ }
+ 
++SPIRVID SPIRVProducerPassImpl::getSPIRVLayoutConstant(
++    Constant *C, bool needs_layout, DenseMap<Constant *, SPIRVID> &cache) {
++  if (!needs_layout)
++    return getSPIRVConstant(C);
++
++  Type *Ty = C->getType();
++  if (!isa<ArrayType>(Ty) && !isa<StructType>(Ty))
++    return getSPIRVConstant(C);
++
++  auto It = cache.find(C);
++  if (It != cache.end())
++    return It->second;
++
++  SPIRVID TyID = getSPIRVType(Ty, true);
++  SPIRVOperandVec Ops;
++  Ops << TyID;
++
++  SPIRVID RID;
++  if (isa<UndefValue>(C)) {
++    RID = addSPIRVInst<kConstants>(spv::OpUndef, Ops);
++  } else if (C->isNullValue() || isa<ConstantAggregateZero>(C)) {
++    RID = addSPIRVInst<kConstants>(spv::OpConstantNull, Ops);
++  } else if (auto *CA = dyn_cast<ConstantAggregate>(C)) {
++    for (unsigned i = 0; i < CA->getNumOperands(); ++i) {
++      auto *Elem = dyn_cast<Constant>(CA->getOperand(i));
++      if (!Elem)
++        return getSPIRVConstant(C);
++      Ops << getSPIRVLayoutConstant(Elem, true, cache);
++    }
++    RID = addSPIRVInst<kConstants>(spv::OpConstantComposite, Ops);
++  } else if (auto *CDS = dyn_cast<ConstantDataSequential>(C)) {
++    if (!isa<ArrayType>(Ty))
++      return getSPIRVConstant(C);
++    for (unsigned i = 0; i < CDS->getNumElements(); ++i) {
++      Ops << getSPIRVLayoutConstant(CDS->getElementAsConstant(i), true, cache);
++    }
++    RID = addSPIRVInst<kConstants>(spv::OpConstantComposite, Ops);
++  } else {
++    return getSPIRVConstant(C);
++  }
++  cache[C] = RID;
++  return RID;
++}
++
+ SPIRVID SPIRVProducerPassImpl::getSPIRVValue(Value *V, Type *TyHint) {
+   if (V->getType()->isPointerTy() &&
+       (isa<ConstantPointerNull>(V) || isa<UndefValue>(V))) {
+@@ -3404,15 +3552,24 @@
+   const auto spvSC = GetStorageClass(AS);
+ 
+   const bool module_scope_constant_external_init =
+-      (AS == AddressSpace::Constant) && GV.hasInitializer() &&
+-      clspv::Option::ModuleConstantsInStorageBuffer();
++      (AS == AddressSpace::Constant ||
++       (AS == AddressSpace::Global &&
++        GV.getName() == clspv::ClusteredConstantsVariableName())) &&
++      GV.hasInitializer() && clspv::Option::ModuleConstantsInStorageBuffer();
+ 
+   const bool is_printf_buffer = GV.getName() == PrintfBufferVariableName();
+ 
+   if (GV.hasInitializer()) {
+     auto GVInit = GV.getInitializer();
+     if (!isa<UndefValue>(GVInit) && !module_scope_constant_external_init) {
+-      InitializerID = getSPIRVValue(GVInit);
++      if (PointerRequiresLayout(AS) &&
++          (isa<ArrayType>(GVInit->getType()) ||
++           isa<StructType>(GVInit->getType()))) {
++        DenseMap<Constant *, SPIRVID> cache;
++        InitializerID = getSPIRVLayoutConstant(GVInit, true, cache);
++      } else {
++        InitializerID = getSPIRVValue(GVInit);
++      }
+     }
+   }
+ 
+@@ -4881,6 +5038,48 @@
+     return addSPIRVInst(spv::OpLoad, Ops);
+   };
+ 
++  if (FuncInfo.getType() == Builtins::kIntelSubGroupShuffleDown ||
++      FuncInfo.getType() == Builtins::kIntelSubGroupShuffleUp) {
++    addCapability(spv::CapabilityGroupNonUniformShuffle);
++    auto *Int32Ty = Type::getInt32Ty(module->getContext());
++    auto loadI32Builtin = [this, Int32Ty](spv::BuiltIn BI, spv::Capability Cap) {
++      SPIRVOperandVec Ops;
++      Ops << Int32Ty << getSPIRVBuiltin(BI, Int32Ty, Cap);
++      return addSPIRVInst(spv::OpLoad, Ops);
++    };
++    SPIRVID Size =
++        loadI32Builtin(spv::BuiltInSubgroupSize, spv::CapabilityGroupNonUniform);
++    SPIRVID Lane = loadI32Builtin(spv::BuiltInSubgroupLocalInvocationId,
++                                  spv::CapabilityGroupNonUniform);
++    SPIRVOperandVec Ops;
++    SPIRVID Delta =
++        getSPIRVValue(Call->getArgOperand(2), Int32Ty);
++    if (FuncInfo.getType() == Builtins::kIntelSubGroupShuffleUp) {
++      Ops << Int32Ty << Size << Call->getArgOperand(2);
++      Delta = addSPIRVInst(spv::OpISub, Ops);
++      Ops.clear();
++    }
++    Ops << Int32Ty << Lane << Delta;
++    SPIRVID Index = addSPIRVInst(spv::OpIAdd, Ops);
++    Ops.clear();
++    Ops << Call->getType() << getSPIRVInt32Constant(spv::ScopeSubgroup)
++        << Call->getArgOperand(0) << Index;
++    SPIRVID Current = addSPIRVInst(spv::OpGroupNonUniformShuffle, Ops);
++    Ops.clear();
++    Ops << Int32Ty << Index << Size;
++    SPIRVID NextIndex = addSPIRVInst(spv::OpISub, Ops);
++    Ops.clear();
++    Ops << Call->getType() << getSPIRVInt32Constant(spv::ScopeSubgroup)
++        << Call->getArgOperand(1) << NextIndex;
++    SPIRVID Next = addSPIRVInst(spv::OpGroupNonUniformShuffle, Ops);
++    Ops.clear();
++    Ops << getSPIRVType(Type::getInt1Ty(module->getContext())) << Index << Size;
++    SPIRVID Cond = addSPIRVInst(spv::OpULessThan, Ops);
++    Ops.clear();
++    Ops << Call->getType() << Cond << Current << Next;
++    return addSPIRVInst(spv::OpSelect, Ops);
++  }
++
+   spv::Op op = spv::OpNop;
+   switch (FuncInfo.getType()) {
+   case Builtins::kGetSubGroupSize: {
+@@ -6779,9 +6978,30 @@
+       type_id = getSPIRVType(Ty);
+     }
+ 
+-    Ops << type_id << getSPIRVValue(I.getOperand(0), DataTy)
+-        << getSPIRVValue(retypeNullOrUndefPointer(I.getOperand(1), Ty), DataTy)
+-        << getSPIRVValue(retypeNullOrUndefPointer(I.getOperand(2), Ty), DataTy);
++    if (Ty->isPointerTy()) {
++      auto castPointerOperand = [&](Value *V) -> SPIRVID {
++        V = retypeNullOrUndefPointer(V, Ty);
++        SPIRVID OpID = getSPIRVValue(V, DataTy);
++        if (GetStorageClass(Ty->getPointerAddressSpace()) ==
++            spv::StorageClassPhysicalStorageBuffer) {
++          auto It = IDTypeMap.find(OpID.get());
++          if (It != IDTypeMap.end() && It->second.isValid() &&
++              It->second != type_id) {
++            SPIRVOperandVec CastOps;
++            CastOps << type_id << OpID;
++            return addSPIRVInst(spv::OpBitcast, CastOps);
++          }
++        }
++        return OpID;
++      };
++      Ops << type_id << getSPIRVValue(I.getOperand(0), DataTy)
++          << castPointerOperand(I.getOperand(1))
++          << castPointerOperand(I.getOperand(2));
++    } else {
++      Ops << type_id << getSPIRVValue(I.getOperand(0), DataTy)
++          << getSPIRVValue(I.getOperand(1), DataTy)
++          << getSPIRVValue(I.getOperand(2), DataTy);
++    }
+ 
+     RID = addSPIRVInst(spv::OpSelect, Ops);
+     break;
+@@ -7020,7 +7240,26 @@
+     // Pointer comparisons are only supported from SPIR-V 1.4 onwards.
+     Type *ArgTy = CmpI->getOperand(0)->getType();
+     if (isa<PointerType>(ArgTy)) {
+-      if (SpvVersion() >= SPIRVVersion::SPIRV_1_4) {
++      if (GetStorageClass(ArgTy->getPointerAddressSpace()) ==
++          spv::StorageClassPhysicalStorageBuffer) {
++        SPIRVOperandVec Ops;
++        auto *lhs = CmpI->getOperand(0);
++        auto *rhs = CmpI->getOperand(1);
++        auto *Int64Ty = Type::getInt64Ty(Context);
++        auto ToU64 = [&](Value *V) -> SPIRVID {
++          if (isa<ConstantPointerNull>(V)) {
++            return getSPIRVInt64Constant(0);
++          }
++          SPIRVID PtrID = getSPIRVValue(V);
++          SPIRVOperandVec ConvOps;
++          ConvOps << Int64Ty << PtrID;
++          return addSPIRVInst(spv::OpConvertPtrToU, ConvOps);
++        };
++        SPIRVID lhs_u64 = ToU64(lhs);
++        SPIRVID rhs_u64 = ToU64(rhs);
++        Ops << CmpI->getType() << lhs_u64 << rhs_u64;
++        RID = addSPIRVInst(GetSPIRVCmpOpcode(CmpI), Ops);
++      } else if (SpvVersion() >= SPIRVVersion::SPIRV_1_4) {
+         SPIRVOperandVec Ops;
+         auto *lhs = CmpI->getOperand(0);
+         auto *rhs = CmpI->getOperand(1);
+@@ -7037,7 +7276,7 @@
+           Ops.clear();
+           Ops << type_id;
+           cmp_rhs = addSPIRVInst<kConstants>(spv::Op::OpConstantNull, Ops);
+-        } else if (rhs_ty && isa<ConstantPointerNull>(rhs)) {
++        } else if (rhs_ty && isa<ConstantPointerNull>(lhs)) {
+           cmp_rhs = getSPIRVValue(rhs);
+           auto type_id = getSPIRVPointerType(rhs->getType(), rhs_ty);
+           Ops.clear();
+@@ -7248,14 +7487,21 @@
+       RID = addSPIRVInst(spv::OpAtomicLoad, Ops);
+     } else {
+       uint32_t memory_access = spv::MemoryAccessAlignedMask;
+-      if (LD->isVolatile()) {
++      if (LD->isVolatile() ||
++          GetStorageClass(LD->getPointerAddressSpace()) ==
++              spv::StorageClassPhysicalStorageBuffer) {
+         memory_access |= spv::MemoryAccessVolatileMask;
+       }
+       if (clspv::Option::VulkanMemoryModel() && isNonPrivatePointer(ptr)) {
+         memory_access |= spv::MemoryAccessNonPrivatePointerKHRMask;
+       }
+       Ops << memory_access;
+-      Ops << static_cast<uint32_t>(LD->getAlign().value());
++      uint32_t load_align = static_cast<uint32_t>(LD->getAlign().value());
++      if (GetStorageClass(LD->getPointerAddressSpace()) ==
++          spv::StorageClassPhysicalStorageBuffer) {
++        load_align = std::max(load_align, LargestScalarByteSize(LD->getType()));
++      }
++      Ops << load_align;
+       RID = addSPIRVInst(spv::OpLoad, Ops);
+     }
+ 
+@@ -7311,14 +7557,23 @@
+       // Align MemoryOperand helps store vectorization and is required for
+       // PhysicalStorageBuffer
+       uint32_t memory_access = spv::MemoryAccessAlignedMask;
+-      if (ST->isVolatile()) {
++      if (ST->isVolatile() ||
++          GetStorageClass(ST->getPointerAddressSpace()) ==
++              spv::StorageClassPhysicalStorageBuffer) {
+         memory_access |= spv::MemoryAccessVolatileMask;
+       }
+       if (clspv::Option::VulkanMemoryModel() && isNonPrivatePointer(ptr)) {
+         memory_access |= spv::MemoryAccessNonPrivatePointerKHRMask;
+       }
+       Ops << memory_access;
+-      Ops << static_cast<uint32_t>(ST->getAlign().value());
++      uint32_t store_align = static_cast<uint32_t>(ST->getAlign().value());
++      if (GetStorageClass(ST->getPointerAddressSpace()) ==
++          spv::StorageClassPhysicalStorageBuffer) {
++        store_align = std::max(
++            store_align,
++            LargestScalarByteSize(ST->getValueOperand()->getType()));
++      }
++      Ops << store_align;
+ 
+       RID = addSPIRVInst(spv::OpStore, Ops);
+     }
+@@ -7557,9 +7812,11 @@
+       SPIRVOperandVec Ops;
+ 
+       Type *TyHint = PHI->getType();
++      SPIRVID PHITypeID;
+       if (PHITy->isPointerTy()) {
+         TyHint = InferType(PHI, module->getContext(), &InferredTypeCache);
+-        Ops << getSPIRVPointerType(PHITy, TyHint);
++        PHITypeID = getSPIRVPointerType(PHITy, TyHint);
++        Ops << PHITypeID;
+       } else {
+         Ops << PHITy;
+       }
+@@ -7567,7 +7824,19 @@
+       for (unsigned j = 0; j < PHI->getNumIncomingValues(); j++) {
+         Value *Incoming =
+             retypeNullOrUndefPointer(PHI->getIncomingValue(j), PHITy);
+-        Ops << getSPIRVValue(Incoming, TyHint) << PHI->getIncomingBlock(j);
++        SPIRVID IncomingID = getSPIRVValue(Incoming, TyHint);
++        if (PHITy->isPointerTy() &&
++            GetStorageClass(PHITy->getPointerAddressSpace()) ==
++                spv::StorageClassPhysicalStorageBuffer) {
++          auto It = IDTypeMap.find(IncomingID.get());
++          if (It != IDTypeMap.end() && It->second.isValid() &&
++              It->second != PHITypeID) {
++            SPIRVOperandVec CastOps;
++            CastOps << PHITypeID << IncomingID;
++            IncomingID = addSPIRVInst(spv::OpBitcast, CastOps);
++          }
++        }
++        Ops << IncomingID << PHI->getIncomingBlock(j);
+       }
+ 
+       replaceSPIRVInst(Placeholder, spv::OpPhi, Ops);
